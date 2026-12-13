@@ -926,21 +926,29 @@ void llama_context::ensure_kv_capacity(uint32_t incoming) {
     moe_retired = moe_host_stats();
     moe_cache.reset();
 
+    // Keep some expert capacity through medium contexts. A full state restore can skip this step.
+    auto next_params = cparams;
+    constexpr uint32_t middle = 65536;
+    const char * staged = getenv("LLAMA_MOE_STAGED");
+    if (staged && atoi(staged) == 1 && elastic_cells < middle && cparams.n_ctx_seq > middle && incoming <= middle - used) {
+        next_params.n_ctx_seq = middle;
+    }
+
     // Replace both stores together. The recurrent state and pool layout stay in place.
     {
-        llama_memory_ptr full(model.create_memory(elastic_params, cparams));
-        auto * next = static_cast<llama_memory_hybrid_idx *>(full.get());
+        llama_memory_ptr expanded(model.create_memory(elastic_params, next_params));
+        auto * next = static_cast<llama_memory_hybrid_idx *>(expanded.get());
         next->get_mem_attn()->copy_prefix(*mem->get_mem_attn());
         next->get_mem_idx()->copy_prefix(*mem->get_mem_idx());
         mem->get_mem_attn()->swap_storage(*next->get_mem_attn());
         mem->get_mem_idx()->swap_storage(*next->get_mem_idx());
     }
-    elastic_cells = 0;
+    elastic_cells = next_params.n_ctx_seq == cparams.n_ctx_seq ? 0 : next_params.n_ctx_seq;
     // Drop the compact scheduler so the workspace banks are measured again.
     sched.reset();
     sched_reserve();
     LLAMA_LOG_INFO("%s: elastic KV grew to %u cells, prefix %u, %.2f ms\n", __func__,
-            cparams.n_ctx_seq, used, (ggml_time_us() - start)/1000.0);
+            next_params.n_ctx_seq, used, (ggml_time_us() - start)/1000.0);
 }
 
 void llama_context::sched_reserve() {
