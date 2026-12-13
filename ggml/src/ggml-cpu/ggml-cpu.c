@@ -3217,10 +3217,112 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
-// Try to fuse the current node with subsequent nodes for better performance.
-// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+static bool ggml_cpu_sparse_ffn = false;
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+// Compute only the CPU routes. Quantize each input once and feed the gate and up rows directly to SwiGLU.
+static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, const struct ggml_compute_params * p) {
+    const enum ggml_op ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
+    const int output = idx + 3;
+    if (!ggml_can_fuse_subgraph(graph, idx, 4, ops, &output, 1)) {
+        return false;
+    }
+    struct ggml_tensor * a = graph->nodes[idx];
+    struct ggml_tensor * b = graph->nodes[idx + 1];
+    struct ggml_tensor * act = graph->nodes[idx + 2];
+    struct ggml_tensor * dst = graph->nodes[output];
+    const struct ggml_tensor * in = a->src[1];
+    const struct ggml_tensor * ids = a->src[2];
+    if (ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || act->src[0] != a || act->src[1] != b ||
+            dst->src[1] != act || b->src[1] != in || b->src[2] != ids || dst->src[2] != ids ||
+            a->src[3] || b->src[3] || dst->src[3] || a->src[4] || b->src[4] || dst->src[4] ||
+            in->type != GGML_TYPE_F32 || in->ne[1] != 1 || in->ne[3] != 1 || !ggml_is_contiguous(in) ||
+            ids->ne[0] < 1 || ids->ne[0] > 16 || ids->ne[1] < 1 || ids->ne[1] > 8 || ids->ne[1] != in->ne[2] ||
+            !ggml_is_contiguous(ids) || !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const struct ggml_tensor * gate = a->src[0];
+    const struct ggml_tensor * up = b->src[0];
+    const struct ggml_tensor * down = dst->src[0];
+    if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != down->ne[2] ||
+            (gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S && gate->type != GGML_TYPE_IQ3_S && gate->type != GGML_TYPE_IQ4_XS) ||
+            (down->type != GGML_TYPE_IQ4_NL && down->type != GGML_TYPE_Q2_0) ||
+            gate->ne[1] % 64 || down->ne[1] % 64 || gate->ne[2] < 64 ||
+            gate->ne[0] > 65536 || gate->ne[1] > 65536 || down->ne[1] > 65536 ||
+            gate->op != GGML_OP_NONE || up->op != GGML_OP_NONE || down->op != GGML_OP_NONE) {
+        return false;
+    }
+
+    const int k = gate->ne[0], m = gate->ne[1], n = down->ne[1];
+    const int used = ids->ne[0], tokens = ids->ne[1];
+    const size_t row = ggml_row_size(GGML_TYPE_Q8_K, k);
+    const size_t mid = ggml_row_size(GGML_TYPE_Q8_0, m);
+    const size_t offset = GGML_PAD(row*tokens, 64);
+    if (offset + mid*used*tokens > p->wsize) {
+        return false;
+    }
+
+    const int ith = p->ith, nth = p->nth;
+    const int32_t * route = ids->data;
+    int active[16*8];
+    int count = 0;
+    for (int i = 0; i < used*tokens; ++i) {
+        GGML_ASSERT(route[i] >= -1 && route[i] < gate->ne[2]);
+        if (route[i] >= 0) {
+            active[count++] = i;
+        }
+    }
+    char * x = p->wdata;
+    char * z = x + offset;
+    for (int t = ith; t < tokens; t += nth) {
+        type_traits_cpu[GGML_TYPE_Q8_K].from_float((const float *) in->data + t*k, x + t*row, k);
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(p->threadpool, nth);
+    }
+    ggml_barrier(p->threadpool);
+
+    const ggml_vec_dot_t dot = type_traits_cpu[gate->type].vec_dot;
+    enum { tile = 64 };
+    const int tiles = m/tile;
+    const size_t tile_bytes = ggml_row_size(GGML_TYPE_Q8_0, tile);
+    for (int job = ith; job < count*tiles; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
+        const int i = active[job/tiles];
+        const int start = job%tiles*tile;
+        const char * w0 = (const char *) gate->data + route[i]*gate->nb[2] + start*gate->nb[1];
+        const char * w1 = (const char *) up->data + route[i]*up->nb[2] + start*up->nb[1];
+        const char * q = x + (i/used)*row;
+        float g[tile], u[tile], y[tile];
+        for (int j = 0; j < tile; ++j) {
+            dot(k, g + j, 0, w0 + j*gate->nb[1], 0, q, 0, 1);
+            dot(k, u + j, 0, w1 + j*up->nb[1], 0, q, 0, 1);
+        }
+        ggml_vec_swiglu_f32(tile, y, g, u);
+        type_traits_cpu[GGML_TYPE_Q8_0].from_float(y, z + i*mid + (job%tiles)*tile_bytes, tile);
+    }
+    for (int i = ith; i < used*tokens; i += nth) {
+        if (route[i] == -1) {
+            memset((float *) dst->data + i*n, 0, n*sizeof(float));
+        }
+    }
+    ggml_barrier(p->threadpool);
+
+    const ggml_vec_dot_t dot_down = type_traits_cpu[down->type].vec_dot;
+    const int rows = n/tile;
+    for (int job = ith; job < count*rows; job += nth) {
+        const int i = active[job/rows];
+        const int start = job%rows*tile;
+        const char * w = (const char *) down->data + route[i]*down->nb[2] + start*down->nb[1];
+        float * out = (float *) dst->data + i*n + start;
+        for (int j = 0; j < tile; ++j) {
+            dot_down(m, out + j, 0, w + j*down->nb[1], 0, z + i*mid, 0, 1);
+        }
+    }
+    return true;
+}
+
+// Try to fuse the current node with subsequent nodes for better performance.
+// Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3232,6 +3334,10 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (ggml_cpu_sparse_ffn && node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_try_sparse_ffn(cgraph, node_n, params)) {
+        return 3;
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
@@ -4091,6 +4197,8 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+            env = getenv("GGML_CPU_SPARSE_FFN");
+            ggml_cpu_sparse_ffn = (env != NULL && atoi(env) == 1);
         }
 
         is_first_call = false;

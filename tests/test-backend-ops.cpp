@@ -7712,6 +7712,45 @@ struct test_mul_mat_id_fusion : public test_case {
     }
 };
 
+struct test_sparse_ffn : public test_case {
+    const ggml_type gate_type;
+    const ggml_type down_type;
+    const int tokens;
+    const int routes;
+
+    test_sparse_ffn(ggml_type gate_type, ggml_type down_type, int tokens, int routes) :
+        gate_type(gate_type), down_type(down_type), tokens(tokens), routes(routes) {}
+
+    std::string vars() override { return VARS_TO_STR4(gate_type, down_type, tokens, routes); }
+    std::string op_desc(ggml_tensor *) override { return "SPARSE_FFN"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int hidden = tokens == 3 ? 640 : 128;
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, tokens);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 10, tokens);
+        ggml_set_name(ids, "routes");
+        auto * gate = ggml_new_tensor_3d(ctx, gate_type, 256, hidden, 64);
+        auto * up   = ggml_new_tensor_3d(ctx, gate_type, 256, hidden, 64);
+        auto * down = ggml_new_tensor_3d(ctx, down_type, hidden, 256, 64);
+        auto * act = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, x, ids), ggml_mul_mat_id(ctx, up, x, ids));
+        return ggml_mul_mat_id(ctx, down, act, ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 64, true);
+        auto * ids = ggml_get_tensor(ctx, "routes");
+        std::vector<int32_t> values(ggml_nelements(ids), -1);
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (int(i % 10) < routes) {
+                values[i] = (i % 5)*13;
+            }
+        }
+        ggml_backend_tensor_set(ids, values.data(), 0, ggml_nbytes(ids));
+    }
+};
+
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -14632,6 +14671,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (int64_t n : {9, 33, 128}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, k, {1, 1}, {1, 1}));
             }
+        }
+    }
+
+    for (ggml_type gate : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
+        for (ggml_type down : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+            test_cases.emplace_back(new test_sparse_ffn(gate, down, 1, 0));
+            test_cases.emplace_back(new test_sparse_ffn(gate, down, 3, 3));
+            test_cases.emplace_back(new test_sparse_ffn(gate, down, 8, 10));
         }
     }
 
