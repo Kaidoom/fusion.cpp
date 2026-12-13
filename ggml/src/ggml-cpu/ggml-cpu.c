@@ -3247,7 +3247,7 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != down->ne[2] ||
             (gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S && gate->type != GGML_TYPE_IQ3_S && gate->type != GGML_TYPE_IQ4_XS) ||
             (down->type != GGML_TYPE_IQ4_NL && down->type != GGML_TYPE_Q2_0) ||
-            gate->ne[1] % 64 || down->ne[1] % 64 || gate->ne[2] < 64 ||
+            gate->ne[1] % 64 || down->ne[1] % 64 || gate->ne[2] < 64 || gate->ne[2] > 512 ||
             gate->ne[0] > 65536 || gate->ne[1] > 65536 || down->ne[1] > 65536 ||
             gate->op != GGML_OP_NONE || up->op != GGML_OP_NONE || down->op != GGML_OP_NONE) {
         return false;
@@ -3265,10 +3265,15 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     const int ith = p->ith, nth = p->nth;
     const int32_t * route = ids->data;
     int active[16*8];
+    uint8_t visits[512] = {0};
     int count = 0;
     for (int i = 0; i < used*tokens; ++i) {
         GGML_ASSERT(route[i] >= -1 && route[i] < gate->ne[2]);
         if (route[i] >= 0) {
+            // Let the tiled CPU kernel handle experts with eight or more rows.
+            if (++visits[route[i]] >= 8) {
+                return false;
+            }
             active[count++] = i;
         }
     }
@@ -4198,7 +4203,8 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
             env = getenv("GGML_CPU_SPARSE_FFN");
-            ggml_cpu_sparse_ffn = (env != NULL && atoi(env) == 1);
+            const char * forced = getenv("GGML_CPU_TILED_MM_FORCE");
+            ggml_cpu_sparse_ffn = env && atoi(env) == 1 && !(forced && atoi(forced));
         }
 
         is_first_call = false;
