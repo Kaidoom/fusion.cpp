@@ -5351,6 +5351,11 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
+llama_moe_host_stats llama_get_moe_host_stats(const llama_context * ctx) {
+    const auto * cache = ctx->get_moe_cache();
+    return cache ? cache->host_stats() : llama_moe_host_stats{};
+}
+
 llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     const llama_moe_cache * moe_cache = ctx->get_moe_cache();
     return moe_cache ? moe_cache->borrow_info(dev) : llama_moe_cache_borrow_info{};

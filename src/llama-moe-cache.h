@@ -7,6 +7,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_moe_host_stats;
 struct llm_graph_context;
 struct llama_moe_cache_borrow_info;
 
@@ -52,6 +53,7 @@ public:
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
+    llama_moe_host_stats host_stats() const;
 
     // the experts of w in the cache, nullptr if w is not cached
     // for borrowed layers, the banks of the graph being built, nullptr if it has none

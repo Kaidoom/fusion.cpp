@@ -127,6 +127,18 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_mem_available();
 
+// Cumulative counters from small host lookups. Disabled for device-side lookup.
+struct llama_moe_host_stats {
+    size_t hits;
+    size_t cpu;
+    size_t uploads;
+    size_t bytes;
+    size_t calls;
+    int64_t wait_us;
+};
+
+LLAMA_API llama_moe_host_stats llama_get_moe_host_stats(const struct llama_context * ctx);
+
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 struct llama_moe_cache_borrow_info {
     int32_t  n_layers; // 0 if none

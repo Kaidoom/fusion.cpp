@@ -1029,6 +1029,10 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
 
+    bool report = false;
+    int64_t wait_us = 0;
+    size_t calls = 0;
+
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
@@ -1114,6 +1118,8 @@ struct llama_moe_cache::impl {
         }
 
         // the largest ubatch that no device offloads from the host experts
+        const char * stats_env = getenv("LLAMA_MOE_STATS");
+        report = cpu_share > 0 && stats_env && atoi(stats_env) == 1;
         const char * borrow = getenv("LLAMA_MOE_BORROW");
         if (borrow && atoi(borrow) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE")) {
             borrow_n_tokens = (uint32_t) max_in_graph;
@@ -1944,9 +1950,16 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        const bool measure = report && n_tokens <= max_in_graph;
+        const int64_t start = measure ? ggml_time_us() : 0;
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+
+        if (measure) {
+            wait_us += ggml_time_us() - start;
+            calls++;
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2011,7 +2024,7 @@ struct llama_moe_cache::impl {
             uploads.clear();
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        stats & st = n_tokens <= max_in_graph ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
@@ -2329,6 +2342,11 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
+
+llama_moe_host_stats llama_moe_cache::host_stats() const {
+    const auto & st = pimpl->stats_small;
+    return { st.hits, st.cpu, st.misses - st.cpu, st.bytes, pimpl->calls, pimpl->wait_us };
+}
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);

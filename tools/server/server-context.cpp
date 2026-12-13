@@ -434,6 +434,8 @@ struct server_slot {
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
+    llama_moe_host_stats moe_start = {};
+
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
@@ -782,6 +784,18 @@ struct server_slot {
     }
 
     void print_timings() const {
+        if (llama_n_seq_max(ctx_tgt) == 1) {
+            const auto now = llama_get_moe_host_stats(ctx_tgt);
+            if (now.calls > moe_start.calls) {
+                const size_t hits = now.hits - moe_start.hits;
+                const size_t cpu = now.cpu - moe_start.cpu;
+                const size_t uploads = now.uploads - moe_start.uploads;
+                SLT_INF(*this, "MoE (<=8 tokens): %zu hits (%.2f%%), %zu CPU misses, %zu uploads (%.2f MiB), host wait for routing IDs %.1f us/lookup\n",
+                        hits, 100.0*hits/(hits + cpu + uploads), cpu, uploads, (now.bytes - moe_start.bytes)/1048576.0,
+                        (double) (now.wait_us - moe_start.wait_us)/(now.calls - moe_start.calls));
+            }
+        }
+
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
@@ -4038,6 +4052,7 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+                        slot.moe_start = llama_get_moe_host_stats(slot.ctx_tgt);
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
