@@ -214,6 +214,7 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    llama_moe_host_stats moe_host_stats() const;
     const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
 
     //
@@ -354,6 +355,12 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    llama_moe_host_stats moe_retired = {};
+    llama_memory_params elastic_params = {};
+    uint32_t elastic_cells = 0;
+
+    size_t elastic_cache_size(const llama_memory_context_i * mctx);
+    void ensure_kv_capacity(uint32_t incoming);
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

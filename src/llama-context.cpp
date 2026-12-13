@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -569,7 +570,26 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        // The fit pass and public context size always use the full window.
+        auto initial = cparams;
+        const char * elastic = getenv("LLAMA_MOE_ELASTIC");
+        constexpr uint32_t start_cells = 16384;
+        if (elastic && atoi(elastic) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
+                model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
+                !params_mem.no_alloc && !params_mem.mem_other && model.n_devices() == 1 && model.n_gpu_layers() >= hparams.n_layer() &&
+                cparams.moe_cache_size > 0 && cparams.moe_cache_cpu_share > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                !cparams.training && cparams.offload_kqv && cparams.flash_attn && !cparams.auto_fa && cparams.n_seq_max == 1 &&
+                cparams.n_ctx_seq > start_cells && cparams.n_ubatch <= start_cells) {
+            elastic_cells = initial.n_ctx_seq = start_cells;
+            elastic_params = params_mem;
+        }
+        memory.reset(model.create_memory(params_mem, initial));
+        if (elastic_cells) {
+            auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+            if (!mem || !mem->get_mem_idx()) {
+                throw std::runtime_error("elastic MoE requires indexed hybrid attention");
+            }
+        }
     }
 
     // init backends
@@ -636,7 +656,7 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
+        if (cparams.moe_cache_size > 0 && !elastic_cells) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
@@ -852,6 +872,77 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     return res;
 }
 
+// Compare target prefill graphs without allocating the full window. The draft keeps its own reservation.
+size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx) {
+    auto params = elastic_params;
+    params.no_alloc = true;
+    llama_memory_ptr full(model.create_memory(params, cparams));
+    auto full_ctx = full->init_full();
+    if (!full_ctx) {
+        throw std::runtime_error("cannot measure full KV cache");
+    }
+
+    auto measure = [&](const llama_memory_i * mem, const llama_memory_context_i * ctx) {
+        std::vector<size_t> sizes(backend_ptrs.size());
+        const uint32_t outputs = std::min(cparams.n_ubatch, cparams.n_outputs_max);
+        if (!graph_reserve(cparams.n_ubatch, 1, outputs, ctx, true, sizes.data())) {
+            throw std::runtime_error("cannot measure prefill graph");
+        }
+        auto usage = mem->memory_breakdown();
+        size_t total = 0;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                total += sizes[i] + usage[backend_buft[i]];
+            }
+        }
+        return total;
+    };
+    const size_t limit = measure(full.get(), full_ctx.get());
+    const size_t used  = measure(memory.get(), mctx);
+    const size_t host  = llama_model_host_expert_size(&model);
+    const size_t base  = cparams.moe_cache_size;
+    const size_t extra = limit > used && host > base ? std::min(limit - used, host - base) : 0;
+    LLAMA_LOG_INFO("%s: elastic KV %u/%u cells, %.2f MiB more for experts\n",
+            __func__, elastic_cells, cparams.n_ctx_seq, extra/1048576.0);
+    return base + extra;
+}
+
+void llama_context::ensure_kv_capacity(uint32_t incoming) {
+    auto * mem = static_cast<llama_memory_hybrid_idx *>(memory.get());
+    const uint32_t used = mem->get_mem_attn()->get_cells(0).used_max_p1();
+    if (incoming <= elastic_cells - used) {
+        return;
+    }
+
+    const int64_t start = ggml_time_us();
+    synchronize();
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    ggml_backend_sched_reset(sched.get());
+    sched_need_reserve = true;
+    moe_retired = moe_host_stats();
+    moe_cache.reset();
+
+    // Replace both stores together. The recurrent state and pool layout stay in place.
+    {
+        llama_memory_ptr full(model.create_memory(elastic_params, cparams));
+        auto * next = static_cast<llama_memory_hybrid_idx *>(full.get());
+        next->get_mem_attn()->copy_prefix(*mem->get_mem_attn());
+        next->get_mem_idx()->copy_prefix(*mem->get_mem_idx());
+        mem->get_mem_attn()->swap_storage(*next->get_mem_attn());
+        mem->get_mem_idx()->swap_storage(*next->get_mem_idx());
+    }
+    elastic_cells = 0;
+    // Drop the compact scheduler so the workspace banks are measured again.
+    sched.reset();
+    sched_reserve();
+    LLAMA_LOG_INFO("%s: elastic KV grew to %u cells, prefix %u, %.2f ms\n", __func__,
+            cparams.n_ctx_seq, used, (ggml_time_us() - start)/1000.0);
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -902,6 +993,11 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
     resolve_fused_ops(mctx.get(), n_seqs);
+
+    if (cparams.moe_cache_size && !moe_cache) {
+        const size_t bytes = elastic_cells ? elastic_cache_size(mctx.get()) : cparams.moe_cache_size;
+        moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, bytes, cparams.moe_cache_cpu_share);
+    }
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // without memory, decode() runs only encoder graphs, which do not keep the banks
@@ -2371,6 +2467,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
                 __func__, cparams.n_ubatch, n_tokens_all);
         return -1;
+    }
+
+    if (elastic_cells) {
+        try {
+            ensure_kv_capacity(n_tokens_all);
+        } catch (const std::exception & e) {
+            sched_need_reserve = true;
+            LLAMA_LOG_ERROR("%s: failed to grow KV cache: %s\n", __func__, e.what());
+            return -2;
+        }
     }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
@@ -4248,6 +4354,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        if (elastic_cells) {
+            ensure_kv_capacity(cparams.n_ctx_seq);
+        }
         memory->state_read(io);
     }
 
@@ -4264,6 +4373,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        if (elastic_cells && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            ensure_kv_capacity(cparams.n_ctx_seq);
+        }
         memory->state_read(io, seq_id, flags);
     }
 
@@ -5351,9 +5463,19 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
+llama_moe_host_stats llama_context::moe_host_stats() const {
+    auto s = moe_cache ? moe_cache->host_stats() : llama_moe_host_stats{};
+    s.hits    += moe_retired.hits;
+    s.cpu     += moe_retired.cpu;
+    s.uploads += moe_retired.uploads;
+    s.bytes   += moe_retired.bytes;
+    s.calls   += moe_retired.calls;
+    s.wait_us += moe_retired.wait_us;
+    return s;
+}
+
 llama_moe_host_stats llama_get_moe_host_stats(const llama_context * ctx) {
-    const auto * cache = ctx->get_moe_cache();
-    return cache ? cache->host_stats() : llama_moe_host_stats{};
+    return ctx->moe_host_stats();
 }
 
 llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {

@@ -1252,6 +1252,43 @@ bool llama_kv_cache::get_can_shift() const {
     return true;
 }
 
+// Only for a fresh, larger cache with the same single-stream layout.
+void llama_kv_cache::copy_prefix(const llama_kv_cache & src) {
+    if (&model != &src.model || other || src.other || n_stream != 1 || src.n_stream != 1 ||
+            v_trans || src.v_trans || get_size() < src.get_size() || src.get_has_shift() ||
+            map_layer_ids != src.map_layer_ids || layers.size() != src.layers.size()) {
+        throw std::runtime_error("incompatible KV cache growth");
+    }
+    v_heads = src.v_heads;
+    v_cells[0].set(0, src.v_cells[0]);
+
+    // Keep every cell at its original index, including pooled indexer keys.
+    std::vector<uint8_t> buf;
+    auto copy = [&](ggml_tensor * dst, const ggml_tensor * from) {
+        if (!from && !dst) {
+            return;
+        }
+        if (!from || !dst || dst->type != from->type || dst->nb[1] != from->nb[1] || ggml_nbytes(dst) < ggml_nbytes(from)) {
+            throw std::runtime_error("incompatible KV tensor layout");
+        }
+        buf.resize(ggml_nbytes(from));
+        ggml_backend_tensor_get(from, buf.data(), 0, buf.size());
+        ggml_backend_tensor_set(dst, buf.data(), 0, buf.size());
+    };
+    for (size_t i = 0; i < layers.size(); ++i) {
+        copy(layers[i].k, src.layers[i].k);
+        copy(layers[i].v, src.layers[i].v);
+    }
+}
+
+void llama_kv_cache::swap_storage(llama_kv_cache & src) noexcept {
+    layers.swap(src.layers);
+    ctxs_bufs.bufs.swap(src.ctxs_bufs.bufs);
+    attn_rot_bufs.bufs.swap(src.attn_rot_bufs.bufs);
+    v_heads.swap(src.v_heads);
+    v_cells.swap(src.v_cells);
+}
+
 uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 

@@ -163,6 +163,9 @@ public:
 
     bool get_has_shift() const;
 
+    void copy_prefix(const llama_kv_cache & src);
+    void swap_storage(llama_kv_cache & src) noexcept;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
