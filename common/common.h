@@ -629,8 +629,6 @@ struct common_params {
     // parameters set by the user, which moe_cache_fit keeps
     struct {
         bool load_mode     = false;
-        bool threads       = false;
-        bool threads_batch = false;
         bool n_ubatch      = false;
         bool cpu_share     = false;
     } moe_cache_fit_keep;
@@ -1063,8 +1061,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
-// --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, CPU share, load mode, threads, ubatch)
-// from the free memory and the CPUs, no-op if params.moe_cache_fit is false
+// --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, CPU share, load mode, ubatch)
+// from free memory, no-op if params.moe_cache_fit is false
 void common_moe_cache_fit(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false

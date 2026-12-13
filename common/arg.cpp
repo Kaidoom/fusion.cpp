@@ -1512,7 +1512,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
-            params.moe_cache_fit_keep.threads = true;
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
@@ -1523,7 +1522,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
-            params.moe_cache_fit_keep.threads_batch = true;
         }
     ));
     add_opt(common_arg(
@@ -2788,7 +2786,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache-fit"},
-        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-cpu-share, --load-mode, --threads, --threads-batch and --ubatch-size",
+        "use available memory to set unspecified MoE expert placement, --moe-cache-mib, --moe-cache-cpu-share, --load-mode and --ubatch-size",
         [](common_params & params) {
             params.moe_cache_fit = true;
         }

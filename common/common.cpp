@@ -1354,7 +1354,6 @@ void common_moe_cache_fit(common_params & params) {
     const int32_t         n_ubatch_user  = params.n_ubatch;
     const llama_load_mode load_mode_user = params.load_mode;
     const float           cpu_share_user = params.moe_cache_cpu_share;
-    const int32_t         threads_user[] = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
     auto restore = [&]() {
         if (!placement_user && !tbo.empty()) {
             tbo[0] = { nullptr, nullptr };
@@ -1363,8 +1362,6 @@ void common_moe_cache_fit(common_params & params) {
         params.n_ubatch                  = n_ubatch_user;
         params.load_mode                 = load_mode_user;
         params.moe_cache_cpu_share       = cpu_share_user;
-        params.cpuparams.n_threads       = threads_user[0];
-        params.cpuparams_batch.n_threads = threads_user[1];
     };
 
     // without the cache first: what the model needs as it is
@@ -1507,35 +1504,6 @@ void common_moe_cache_fit(common_params & params) {
         line_share = string_format("%.2f (%s)", (double) params.moe_cache_cpu_share, why.c_str());
     }
 
-    // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
-    // decode runs on --threads; --threads-batch only matters for ubatches of 2 to 8 tokens
-    const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency();
-    std::string line_threads = string_format("%d, batch %d (not changed)", params.cpuparams.n_threads, params.cpuparams_batch.n_threads);
-    if (params.moe_cache_cpu_share > 0.0f && pinned && m.devs.size() == 1 && n_cpu > 2) {
-        const int32_t limit = n_cpu - 2;
-        if (params.cpuparams.n_threads > limit && keep.threads) {
-            if (!keep.cpu_share) {
-                // the share would run through the host lookup with every CPU busy, which is slower than no share
-                params.moe_cache_cpu_share = 0.0f;
-                line_share = "0.00 (the threads leave fewer than 2 CPUs free)";
-            }
-            line_threads = string_format("%d, batch %d (kept as given, fewer than 2 of %d CPUs are free for a CPU share within the graph)",
-                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, n_cpu);
-        } else {
-            bool changed = false;
-            if (params.cpuparams.n_threads > limit) {
-                params.cpuparams.n_threads = limit;
-                changed = true;
-            }
-            if (!keep.threads_batch && params.cpuparams_batch.n_threads > limit) {
-                params.cpuparams_batch.n_threads = limit;
-                changed = true;
-            }
-            line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
-                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
-        }
-    }
-
     // cache size: what the devices have left, checked with the cache in place
     std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
     if (size_user == 0) {
@@ -1587,7 +1555,6 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --ubatch-size          : %s\n", __func__, line_ubatch.c_str());
     LOG_INF("%s:   --load-mode            : %s\n", __func__, line_load.c_str());
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
-    LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
     LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d\n", __func__, placement_user ? "" : "-cmoe ",
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
