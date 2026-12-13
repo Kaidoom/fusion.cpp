@@ -1379,7 +1379,6 @@ void common_moe_cache_fit(common_params & params) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
         return;
     }
-    const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
     if (!placement_user) {
@@ -1412,8 +1411,15 @@ void common_moe_cache_fit(common_params & params) {
         }
         line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
     }
-    const int64_t host_model   = host_weights(m);
-    const int64_t host_experts = placement_user ? host_model : host_model - host_before;
+    const int64_t host_model = host_weights(m);
+
+    // Token tables and other host weights need RAM but cannot occupy expert slots.
+    const int64_t host_experts = (int64_t) m.mem.back().model_experts;
+    if (host_experts <= 0) {
+        restore();
+        LOG_WRN("%s: no host experts on GPU layers, nothing is changed\n", __func__);
+        return;
+    }
 
     // ubatch: a prompt uploads the experts that it uses once per ubatch, so larger is faster, and the compute buffers of the devices grow with it
     // taken when it costs at most a quarter of the room of the cache
@@ -1473,8 +1479,8 @@ void common_moe_cache_fit(common_params & params) {
 
     // CPU share: the CPU takes the misses that the upload link is too slow for, and they are not cached
     // so the share falls as the cache holds more of the experts, and with most of them cached a share only costs
-    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
-    const double  cached     = host_experts > 0 ? std::min((double) size_first/(double) host_experts, 1.0) : 1.0;
+    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_experts);
+    const double  cached     = std::min((double) size_first/(double) host_experts, 1.0);
     std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
     if (!keep.cpu_share) {
         std::string why;
@@ -1569,14 +1575,14 @@ void common_moe_cache_fit(common_params & params) {
         params.moe_cache_size = (size_t) size;
         if (m.devs.size() == 1) {
             const auto & d = m.mem[0];
-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) d.compute/MiB, margin(0)/MiB, host_model/MiB);
+            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host experts)",
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) d.compute/MiB, margin(0)/MiB, host_experts/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
         }
     }
 
-    LOG_INF("%s: MoE cache arguments, %" PRId64 " MiB of %s in the CPU:\n", __func__, host_experts/MiB, placement_user ? "weights" : "experts");
+    LOG_INF("%s: MoE cache arguments, %" PRId64 " MiB of cacheable experts in the CPU:\n", __func__, host_experts/MiB);
     LOG_INF("%s:   experts in the CPU     : %s\n", __func__, line_placement.c_str());
     LOG_INF("%s:   --ubatch-size          : %s\n", __func__, line_ubatch.c_str());
     LOG_INF("%s:   --load-mode            : %s\n", __func__, line_load.c_str());

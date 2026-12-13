@@ -2143,6 +2143,30 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     return res;
 }
 
+size_t llama_model_host_expert_size(const llama_model * model) {
+    size_t bytes = 0;
+    for (size_t il = 0; il < model->layers.size(); ++il) {
+        const auto experts = llama_moe_cache_layer_experts(model->layers[il]);
+        if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            continue;
+        }
+
+        const auto dev = model->dev_layer((int) il);
+        if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            continue;
+        }
+
+        for (const ggml_tensor * t : experts) {
+            const size_t size = ggml_nbytes(t);
+            if (size > SIZE_MAX - bytes) {
+                return 0;
+            }
+            bytes += size;
+        }
+    }
+    return bytes;
+}
+
 size_t llama_mem_available() {
     return llama_moe_cache_mem_available();
 }

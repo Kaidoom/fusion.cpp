@@ -93,6 +93,7 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
+    size_t  model_experts; // cacheable host expert matrices
     size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
 };
 
