@@ -76,6 +76,8 @@ struct moe_cache_lru {
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
+    std::vector<uint32_t> frequency;
+    bool prefer_reused = false;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
@@ -88,6 +90,11 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        const char * reuse = getenv("LLAMA_MOE_REUSE");
+        prefer_reused = reuse && atoi(reuse) == 1;
+        if (prefer_reused) {
+            frequency.resize(n_expert);
+        }
         reset_slots(n_slots);
     }
 
@@ -256,12 +263,18 @@ struct moe_cache_lru {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
         }
+        const bool rank_pairs = prefer_reused && n_tokens > 1 && n_tokens <= 8;
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
                 uniq.push_back(ids[i]);
+                if (rank_pairs) {
+                    frequency[ids[i]] = 1;
+                }
+            } else if (rank_pairs) {
+                ++frequency[ids[i]];
             }
         }
         if (uniq.size() > (size_t) n_slots) {
@@ -283,11 +296,15 @@ struct moe_cache_lru {
             }
         }
 
-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
+        // Leave low CRF misses to the CPU within each reuse rank. Repeated use raises the CRF.
         // all misses are used at the same clock, so their CRF compare without decay
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
+                // A single upload can serve several tokens. Prefer those experts on the device.
+                if (rank_pairs && frequency[a] != frequency[b]) {
+                    return frequency[a] < frequency[b];
+                }
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
                 return crf_a != crf_b ? crf_a < crf_b : a < b;
