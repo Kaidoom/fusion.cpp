@@ -1259,6 +1259,8 @@ void common_moe_cache_fit(common_params & params) {
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool dflash2 = has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
 
     // the memory that the model and its context need with the current params, without allocating it
     // mem has one entry per device, then the host
@@ -1274,6 +1276,14 @@ void common_moe_cache_fit(common_params & params) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
+            if (dflash2) {
+                auto draft = common_base_params_to_speculative(params);
+                auto mp = common_model_params_to_llama(draft);
+                auto cp = common_context_params_to_llama(draft);
+                const common_fit_extra_model extra { draft.model.get_paths(), &mp, &cp, false };
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level, &extra);
+                return true;
+            }
             m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, log_level);
 
             // a draft model or an MTP context uses the same devices

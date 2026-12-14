@@ -4,6 +4,7 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "speculative.h"
 
 #include "../src/llama-ext.h"
 
@@ -64,21 +65,23 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const common_fit_extra_model * dflash = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
+    llama_model_ptr model_owner(common_model_load(paths_model, mparams_copy));
+    llama_model * model = model_owner.get();
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
+    llama_context_ptr ctx_owner(llama_init_from_model(model, *cparams));
+    llama_context * ctx = ctx_owner.get();
     if (ctx == nullptr) {
-        llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
     }
 
@@ -89,7 +92,38 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ret.back().model_experts = llama_model_host_expert_size(model);
     }
 
-    llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
+    llama_memory_breakdown memory_breakdown;
+    if (dflash) {
+        // DFlash2 reads the target embedding and output tensors. Keep both contexts alive during the measurement.
+        auto mp = *dflash->mparams;
+        mp.no_alloc = true;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model_ptr draft_model(common_model_load(dflash->paths_model, mp));
+        if (!draft_model || llama_model_dflash_variant(draft_model.get()) != LLAMA_DFLASH_VARIANT_DFLASH2) {
+            throw std::runtime_error("expected a DFlash2 model for cache fitting");
+        }
+        auto cp = *dflash->cparams;
+        cp.ctx_other = ctx;
+        cp.n_ctx = llama_n_ctx(ctx);
+        cp.n_rs_seq = 0;
+        llama_context_ptr draft(llama_init_from_model(draft_model.get(), cp));
+        if (!draft) {
+            throw std::runtime_error("failed to measure DFlash2 context");
+        }
+        common_dflash_set_features(ctx, draft.get(), true);
+        llama_set_embeddings_nextn(draft.get(), true, false);
+        llama_fit_reserve(ctx);
+        llama_fit_reserve(draft.get());
+        memory_breakdown = llama_get_memory_breakdown(ctx);
+        for (const auto & [buft, mb] : llama_get_memory_breakdown(draft.get())) {
+            auto & total = memory_breakdown[buft];
+            total.model   += mb.model;
+            total.context += mb.context;
+            total.compute += mb.compute;
+        }
+    } else {
+        memory_breakdown = llama_get_memory_breakdown(ctx);
+    }
 
     for (const auto & [buft, mb] : memory_breakdown) {
         if (ggml_backend_buft_is_host(buft)) {
@@ -163,9 +197,6 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_n_expert    = llama_model_n_expert(model);
 
     common_memory_breakdown_print(ctx);
-
-    llama_free(ctx);
-    llama_model_free(model);
 
     return ret;
 }
@@ -250,9 +281,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const common_fit_extra_model * dflash) {
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, log_level, dflash);
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {

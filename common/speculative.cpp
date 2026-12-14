@@ -980,6 +980,30 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft, bool allow_device) {
+    const llama_model * model = llama_get_model(ctx_dft);
+    const int32_t * ids = llama_model_target_layer_ids(model);
+    const uint32_t n = llama_model_target_layer_ids_n(model);
+    if (!n || !ids) {
+        throw std::runtime_error("DFlash model has no target layers");
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) ids[i], true);
+    }
+
+    // The device buffer stores layers in ascending order. The draft expects metadata order.
+    const char * env = getenv("LLAMA_DFLASH_DEV");
+    const bool ascending = std::adjacent_find(ids, ids + n, [](int32_t a, int32_t b) { return a >= b; }) == ids + n;
+    if (allow_device && ascending && (!env || atoi(env) != 0)) {
+        llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+        if (llama_supports_embd_row(ctx_dft)) {
+            return true;
+        }
+        llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+    }
+    return false;
+}
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -1128,27 +1152,8 @@ protected:
             }
         }
 
-        // turn on extraction of the target layers' input embeddings
-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
-        }
-
-        // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
-        {
-            const char * env = getenv("LLAMA_DFLASH_DEV");
-            const bool ascending = std::adjacent_find(target_layer_ids, target_layer_ids + target_layer_ids_n,
-                    [](int32_t a, int32_t b) { return a >= b; }) == target_layer_ids + target_layer_ids_n;
-
-            use_dev_features = opt.dev_features && ascending && (env == nullptr || atoi(env) != 0);
-            if (use_dev_features) {
-                llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
-                use_dev_features = llama_supports_embd_row(ctx_dft);
-                if (!use_dev_features) {
-                    llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
-                }
-            }
-            LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
-        }
+        use_dev_features = common_dflash_set_features(ctx_tgt, ctx_dft, opt.dev_features);
+        LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
 
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise

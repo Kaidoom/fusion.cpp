@@ -5,6 +5,9 @@
 
 struct common_speculative;
 
+// Use the same extraction graph when measuring and running a block draft.
+bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft, bool allow_device);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 

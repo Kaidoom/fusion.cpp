@@ -122,6 +122,9 @@ LLAMA_API size_t llama_model_host_expert_size(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// Refresh a simulated context after configuring draft features.
+LLAMA_API void llama_fit_reserve(struct llama_context * ctx);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown

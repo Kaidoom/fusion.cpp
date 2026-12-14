@@ -30,6 +30,12 @@ The fast path handles 2,560 values per row, ten routes per token and one to thre
 
 Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
 
+### Fitting a DFlash2 draft
+
+With `--spec-type draft-dflash2`, the MoE fitter measures the target and draft together. The draft can use the target's embeddings and output matrix. The target also retains the selected layer inputs for the draft. Both compute graphs and the layer input buffer count toward the memory budget. A smaller draft can leave more slots for experts.
+
+Check the startup log for the selected `--moe-cache-mib`, the device cache size and the active speculative implementation. The draft can still run if fitting fails, so draft acceptance alone does not confirm that the cache is active.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.

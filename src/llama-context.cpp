@@ -1745,6 +1745,11 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
+    if (model.no_alloc()) {
+        buf_layer_inp_dev = llama_memory_bufs::alloc_buf(ctx_layer_inp_dev.get(), buft, true, "layer inputs");
+        return;
+    }
+
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
@@ -4427,6 +4432,10 @@ void llama_context::perf_reset() {
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
+    if (buf_layer_inp_dev) {
+        auto * buft = ggml_backend_buffer_get_type(buf_layer_inp_dev.get());
+        ret[buft].context += model.no_alloc() ? ggml_backend_buft_get_alloc_size(buft, layer_inp_dev) : ggml_backend_buffer_get_size(buf_layer_inp_dev.get());
+    }
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
@@ -5471,6 +5480,11 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 //
 // ext
 //
+
+void llama_fit_reserve(llama_context * ctx) {
+    GGML_ASSERT(ctx->get_model().no_alloc());
+    ctx->sched_reserve();
+}
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
