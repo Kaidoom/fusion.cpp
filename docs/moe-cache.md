@@ -36,6 +36,8 @@ With `--spec-type draft-dflash2`, the MoE fitter measures the target and draft t
 
 Check the startup log for the selected `--moe-cache-mib`, the device cache size and the active speculative implementation. The draft can still run if fitting fails, so draft acceptance alone does not confirm that the cache is active.
 
+Both fitting and inference log the layer input used by DFlash. A draft can declare `dflash.target.feature_source` as `attn_mix` (Qwen4Exp only) or `mean` (the usual layer input). For older DFlash2 drafts without this field, Qwen4-35B-A3B uses the mixed attention input. Other targets, including FlashNext, retain their usual input. Check for `DFlash layer input = attn_mix` when testing the original Qwen4-35B-A3B DFlash2 draft.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.

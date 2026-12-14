@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -987,9 +988,21 @@ bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft
     if (!n || !ids) {
         throw std::runtime_error("DFlash model has no target layers");
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) ids[i], true);
+    char feature[32];
+    const bool declared = llama_model_meta_val_str(model, "dflash.target.feature_source", feature, sizeof(feature)) >= 0;
+    llama_layer_input source = LLAMA_LAYER_INPUT_DEFAULT;
+    if (declared) {
+        if (std::strcmp(feature, "attn_mix") == 0) {
+            source = LLAMA_LAYER_INPUT_ATTN_MIX;
+        } else if (std::strcmp(feature, "mean") != 0) {
+            throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature);
+        }
+    } else if (llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+        source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
     }
+    llama_set_dflash_layer_inputs(ctx_tgt, model, source);
+    const char * name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : "default";
+    LOG_INF("%s: DFlash layer input = %s (%s)\n", __func__, declared ? feature : name, declared ? "draft metadata" : "model default");
 
     // The device buffer stores layers in ascending order. The draft expects metadata order.
     const char * env = getenv("LLAMA_DFLASH_DEV");
