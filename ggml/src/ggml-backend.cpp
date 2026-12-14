@@ -2390,17 +2390,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        bool has_host_weight = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+            if (ggml_backend_sched_is_host_weight(input)) {
+                has_host_weight = true;
+            } else if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
-        // the host data of async copies can be overwritten by later splits or by the user after this function returns
+
+        ggml_backend_event_t copy_done = nullptr;
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            // The merge can be queued behind the CPU expert upload. Use the prefetch event only when the next split cannot prefetch.
+            if (!has_host_weight && !sched->callback_eval && split->inputs[0].tensor->op == GGML_OP_MUL_MAT_ID && split_id + 1 < sched->n_splits) {
+                const auto & next = splits[split_id + 1];
+                if (next.n_inputs == 1 && ggml_backend_sched_is_host_weight(next.inputs[0].tensor)) {
+                    copy_done = sched->prefetch_events[split_backend_id];
+                }
+            }
+            if (copy_done != nullptr) {
+                ggml_backend_event_record(copy_done, split_backend);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
-        // after the copies above, which may read host memory reused by the copies of the next split
+        // When a prefetch can reuse host memory, the copies above have already finished.
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2412,6 +2427,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            // Wait for the upload before reusing host memory, even if the launch failed.
+            if (copy_done != nullptr) {
+                ggml_backend_event_synchronize(copy_done);
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
