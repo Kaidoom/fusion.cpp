@@ -395,6 +395,9 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // Only inside a copy callback. Read the host copy prefetched for the next split, or return false if unavailable.
+    GGML_API bool                 ggml_backend_sched_read_prefetched(ggml_backend_sched_t sched, const struct ggml_cgraph * split, const struct ggml_tensor * tensor, void * data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
