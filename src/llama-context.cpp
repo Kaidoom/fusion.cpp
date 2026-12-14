@@ -873,7 +873,7 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
 }
 
 // Compare target prefill graphs without allocating the full window. The draft keeps its own reservation.
-size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx) {
+size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx, size_t & workspace) {
     auto params = elastic_params;
     params.no_alloc = true;
     llama_memory_ptr full(model.create_memory(params, cparams));
@@ -893,6 +893,9 @@ size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             if (ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 total += sizes[i] + usage[backend_buft[i]];
+                if (mem == memory.get() && cparams.n_ubatch > 8) {
+                    workspace = sizes[i];
+                }
             }
         }
         return total;
@@ -1003,8 +1006,9 @@ void llama_context::sched_reserve() {
     resolve_fused_ops(mctx.get(), n_seqs);
 
     if (cparams.moe_cache_size && !moe_cache) {
-        const size_t bytes = elastic_cells ? elastic_cache_size(mctx.get()) : cparams.moe_cache_size;
-        moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, bytes, cparams.moe_cache_cpu_share);
+        size_t workspace = 0;
+        const size_t bytes = elastic_cells ? elastic_cache_size(mctx.get(), workspace) : cparams.moe_cache_size;
+        moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, bytes, cparams.moe_cache_cpu_share, workspace);
     }
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use

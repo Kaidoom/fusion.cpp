@@ -359,7 +359,7 @@ private:
     llama_memory_params elastic_params = {};
     uint32_t elastic_cells = 0;
 
-    size_t elastic_cache_size(const llama_memory_context_i * mctx);
+    size_t elastic_cache_size(const llama_memory_context_i * mctx, size_t & workspace);
     void ensure_kv_capacity(uint32_t incoming);
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

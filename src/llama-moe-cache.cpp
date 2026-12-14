@@ -1113,7 +1113,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t workspace) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1243,6 +1243,32 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // The largest group also borrows the prefill workspace. Count it once when dividing persistent storage.
+        const group * borrower = nullptr;
+        size_t credit = 0;
+        size_t overhead = 0;
+        if (workspace && borrow_n_tokens && devices.size() == 1 && groups.size() > 1 &&
+                ggml_backend_buft_get_max_size(devices[0].buft) == SIZE_MAX) {
+            const group & largest = *std::max_element(groups.begin(), groups.end(), [](const group & a, const group & b) {
+                return a.host_bytes < b.host_bytes;
+            });
+            size_t reserved = 0;
+            for (const group & g : groups) {
+                reserved += alloc_size(g, 0);
+            }
+            if (largest.layers.size() > 1 && size > reserved) {
+                const size_t share = (size_t) ((double) (size - reserved)*largest.host_bytes/devices[0].host_bytes);
+                const int32_t minimum = std::min<int64_t>(largest.ref[0]->ne[2], (int64_t) borrow_n_tokens*n_expert_used);
+                const size_t floor = alloc_size(largest, minimum) - alloc_size(largest, 0);
+                if (share > floor) {
+                    borrower = &largest;
+                    credit = std::min(workspace, share - floor);
+                    overhead = reserved;
+                    LLAMA_LOG_INFO("%s: balancing expert slots with %.2f MiB of prefill workspace\n", __func__, credit/1048576.0);
+                }
+            }
+        }
+
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
@@ -1264,7 +1290,13 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            size_t budget = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            if (borrower) {
+                budget = alloc_size(g, 0) + (size_t) (((double) (size - overhead) + credit)*g.host_bytes/d.host_bytes);
+                if (&g == borrower) {
+                    budget -= credit;
+                }
+            }
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
@@ -2357,8 +2389,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t workspace) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, workspace)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
