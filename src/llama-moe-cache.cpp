@@ -58,7 +58,7 @@ struct moe_cache_lru {
     int32_t empty    = 0; // slot of the experts that are not cached
 
     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
-    // the experts computed on the CPU read zero slots after the cached ones on the device
+    // CPU routes stay uncached. Backends without skip IDs read a reserved zero slot.
     std::vector<int32_t *> slot_map;
     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
 
@@ -249,8 +249,8 @@ struct moe_cache_lru {
     };
 
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
-    // a zero slot is used at most once per token, a miss that does not get one is cached instead
+    // n_cpu(n) misses run on the CPU. Their device rows must contribute zero.
+    // A CUDA skip ID needs no zero slot. Otherwise a zero slot is used at most once per token.
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
@@ -310,10 +310,18 @@ struct moe_cache_lru {
                 return crf_a != crf_b ? crf_a < crf_b : a < b;
             });
             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
+            if (n_zero > 0) {
+                token_zero.assign(n_tokens, 0);
+            }
             size_t n_keep = n_c;
             for (size_t i = 0; i < n_keep; ) {
                 const int32_t e = misses[i];
+                if (n_zero == 0) {
+                    // Only the device lookup may see -1. A negative cache slot would count as a hit.
+                    cpu.push_back({ e, -1 });
+                    i++;
+                    continue;
+                }
                 uint64_t used = 0;
                 for (int64_t it = 0; it < n_tokens; ++it) {
                     for (int32_t k = 0; k < n_used; ++k) {
@@ -1016,7 +1024,7 @@ struct llama_moe_cache::impl {
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
-        ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+        ggml_tensor * slot_map_cpu = nullptr; // slot map for split execution, also stages the device skip IDs
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
@@ -1046,6 +1054,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
 
+    bool balance = false;
     bool report = false;
     int64_t wait_us = 0;
     size_t calls = 0;
@@ -1195,9 +1204,17 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
-        // one extra slot at the end, CUDA MMQ can read past the last expert
-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        // Use the CUDA MUL_MAT_ID skip path on the single-device FlashNext profile.
+        const char * adaptive = getenv("LLAMA_MOE_BALANCE");
+        const char * reuse = getenv("LLAMA_MOE_REUSE");
+        balance = cpu_share > 0.0f && cpu_share < 1.0f && model.arch == LLM_ARCH_QWEN4EXP &&
+                  model.hparams.n_expert == 512 && n_expert_used == 10 && model.hparams.n_embd == 2560 &&
+                  devices.size() == 1 && reuse && atoi(reuse) == 1 &&
+                  (!adaptive || atoi(adaptive) == 1) && !getenv("LLAMA_MOE_CACHE_TRACE") &&
+                  strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend))), "CUDA") == 0;
+
+        // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
+        n_zero = cpu_share > 0.0f && !balance ? std::min<int32_t>(n_expert_used, 64) : 0;
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
@@ -1283,7 +1300,7 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         // The borrowed slots are invalidated by host lookups when a prefill reuses their storage.
-        const bool in_graph = borrow_n_tokens == 0 && n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        const bool in_graph = borrow_n_tokens == 0 && cpu_share == 0.0f && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1312,7 +1329,7 @@ struct llama_moe_cache::impl {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            n_tensors_host  += g.layers.size()*(cpu_share > 0.0f ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1401,7 +1418,7 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
-                if (n_zero > 0) {
+                if (cpu_share > 0.0f) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
@@ -2083,7 +2100,16 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        const void * map = l.slot_map->data;
+        if (balance && !cpu.empty()) {
+            int32_t * masked = (int32_t *) l.slot_map_cpu->data;
+            memcpy(masked, map, ggml_nbytes(l.slot_map));
+            for (const auto & f : cpu) {
+                masked[f.expert] = -1;
+            }
+            map = masked;
+        }
+        ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(l.slot_map));
 
         return true;
     }
