@@ -2047,7 +2047,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = get_gf_res_prev(ubatch);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -3206,8 +3206,12 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+llm_graph_result * llama_context::get_gf_res_prev(const llama_ubatch & ubatch) {
+    // DFlash2 requests no logits for either pass. Keep the noise block and feature injection on distinct CUDA graph keys.
+    const bool draft_block = model.arch == LLM_ARCH_DFLASH && ubatch.token && !ubatch.embd && !ubatch.embd_row &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2;
+
+    return gf_res_prev[n_outputs > 0 || draft_block].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -4609,7 +4613,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
