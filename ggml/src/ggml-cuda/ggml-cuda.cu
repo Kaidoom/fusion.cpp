@@ -95,6 +95,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <sys/mman.h>
+#endif
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
@@ -1798,7 +1802,41 @@ static void * ggml_cuda_host_malloc(size_t size) {
     return ptr;
 }
 
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ggml_cuda_host_thp_free(ggml_backend_buffer_t buffer) {
+    CUDA_CHECK(cudaHostUnregister(buffer->context));
+    GGML_ASSERT(munmap(buffer->context, buffer->size) == 0);
+}
+
+static void * ggml_cuda_host_thp_alloc(size_t size) {
+    void * data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED) {
+        return nullptr;
+    }
+
+    // Request huge pages before CUDA pins the range. Linux may still use ordinary pages.
+    if (madvise(data, size, MADV_HUGEPAGE) == 0) {
+        if (cudaHostRegister(data, size, cudaHostRegisterDefault) == cudaSuccess) {
+            return data;
+        }
+        (void) cudaGetLastError();
+    }
+    GGML_ASSERT(munmap(data, size) == 0);
+    return nullptr;
+}
+#endif
+
 static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (size >= 512ull*1024*1024 && !ggml_cuda_pinned_memory_disabled() && ggml_cuda_env_int("GGML_CUDA_HOST_THP", 1) != 0) {
+        if (void * data = ggml_cuda_host_thp_alloc(size)) {
+            ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(data, size);
+            buffer->buft = buft;
+            buffer->iface.free_buffer = ggml_cuda_host_thp_free;
+            return buffer;
+        }
+    }
+#endif
     void * ptr = ggml_cuda_host_malloc(size);
 
     if (ptr == nullptr) {
