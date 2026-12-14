@@ -357,6 +357,43 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f / (float) hc);
 }
 
+// Use the merged projection path for adjacent FlashNext weights during decode and short MTP verification.
+static ggml_tensor * qwen4exp_join_rows(const llm_graph_context & g, const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || g.n_tokens > 3 || g.model.no_alloc() || g.model.n_devices() != 1 ||
+            g.cparams.training || g.cparams.cb_eval || !g.loras->empty() || g.hdmd) {
+        return nullptr;
+    }
+
+    const bool hc  = a->ne[0] == 10240 && a->ne[1] == 320 && b->ne[1] == 4;
+    const bool ssm = a->ne[0] ==  2560 && a->ne[1] ==  48 && b->ne[1] == 48;
+    if ((!hc && !ssm) || a->ne[0] != b->ne[0] || a->type != GGML_TYPE_BF16 || b->type != a->type ||
+            !a->buffer || a->buffer != b->buffer || ggml_backend_buffer_get_usage(a->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+
+    const auto buft = ggml_backend_buffer_get_type(a->buffer);
+    const auto dev  = ggml_backend_buft_get_device(buft);
+    const auto reg  = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || buft != ggml_backend_dev_buffer_type(dev) || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return nullptr;
+    }
+
+    for (const auto * w : { a, b }) {
+        if (!w->data || w->view_src || !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
+                g.get_weight_scale(w) || g.get_input_scale(w) || g.prec_policy.prec_acc.count(w) || g.prec_policy.prec_src1.count(w)) {
+            return nullptr;
+        }
+    }
+    if ((const char *) a->data + ggml_nbytes(a) != b->data) {
+        return nullptr;
+    }
+
+    // Only the tensor metadata belongs to the graph. Both sets of rows stay in the model buffer.
+    ggml_tensor * both = ggml_new_tensor_2d(g.ctx0, a->type, a->ne[0], a->ne[1] + b->ne[1]);
+    ggml_format_name(both, "%s+rows", a->name);
+    return ggml_backend_tensor_alloc(a->buffer, both, a->data) == GGML_STATUS_SUCCESS ? both : nullptr;
+}
+
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
 llama_model_qwen4exp::graph::hc_mix
@@ -383,6 +420,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
+    if (!w_down_inject) {
+        w_down_inject = qwen4exp_join_rows(*this, w_down, w_inject);
+    }
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
@@ -1238,9 +1278,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
-    if (model.layers[il].ssm_beta_alpha_cat) {
+    ggml_tensor * merged = model.layers[il].ssm_beta_alpha_cat;
+    if (!merged) {
+        merged = qwen4exp_join_rows(*this, model.layers[il].ssm_beta, model.layers[il].ssm_alpha);
+    }
+    if (merged) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
-        ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        ggml_tensor * ba = build_lora_mm(merged, cur);
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
