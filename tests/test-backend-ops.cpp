@@ -15406,6 +15406,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_skip_all(type_a, GGML_TYPE_F32, 8, 4, false, 96, n, 512, 0, false, true));
         }
     }
+    // FlashNext cache misses: broadcast the gate/up input, then route separate down rows.
+    for (ggml_type type : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+        const bool gate_up = type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_Q2_0;
+        const int k = gate_up ? 2560 : 640;
+        for (int n : {3, 8, 32}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 10, gate_up, 96, n, k, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_skip_all(type, GGML_TYPE_F32, 16, 10, gate_up, 96, n, k, 0, false, true));
+        }
+    }
     // BF16 src1, CUDA takes MMVF for these
     for (int n : {1, 2, 8}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_BF16, 8, 4, false, 96, n, 512, 0, false, true));
