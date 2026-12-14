@@ -358,6 +358,7 @@ private:
     llama_moe_host_stats moe_retired = {};
     llama_memory_params elastic_params = {};
     uint32_t elastic_cells = 0;
+    size_t elastic_full_workspace = 0;
 
     size_t elastic_cache_size(const llama_memory_context_i * mctx, size_t & workspace);
     void ensure_kv_capacity(uint32_t incoming);

@@ -882,7 +882,7 @@ size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx, si
         throw std::runtime_error("cannot measure full KV cache");
     }
 
-    auto measure = [&](const llama_memory_i * mem, const llama_memory_context_i * ctx) {
+    auto measure = [&](const llama_memory_i * mem, const llama_memory_context_i * ctx, size_t & prefill_bytes) {
         std::vector<size_t> sizes(backend_ptrs.size());
         const uint32_t outputs = std::min(cparams.n_ubatch, cparams.n_outputs_max);
         if (!graph_reserve(cparams.n_ubatch, 1, outputs, ctx, true, sizes.data())) {
@@ -893,15 +893,16 @@ size_t llama_context::elastic_cache_size(const llama_memory_context_i * mctx, si
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             if (ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 total += sizes[i] + usage[backend_buft[i]];
-                if (mem == memory.get() && cparams.n_ubatch > 8) {
-                    workspace = sizes[i];
+                if (cparams.n_ubatch > 8) {
+                    prefill_bytes = sizes[i];
                 }
             }
         }
         return total;
     };
-    const size_t limit = measure(full.get(), full_ctx.get());
-    const size_t used  = measure(memory.get(), mctx);
+    // The final KV expansion skips this measurement. Keep its workspace estimate.
+    const size_t limit = measure(full.get(), full_ctx.get(), elastic_full_workspace);
+    const size_t used  = measure(memory.get(), mctx, workspace);
     const size_t host  = llama_model_host_expert_size(&model);
     const size_t base  = cparams.moe_cache_size;
     const size_t extra = limit > used && host > base ? std::min(limit - used, host - base) : 0;
@@ -1006,7 +1007,7 @@ void llama_context::sched_reserve() {
     resolve_fused_ops(mctx.get(), n_seqs);
 
     if (cparams.moe_cache_size && !moe_cache) {
-        size_t workspace = 0;
+        size_t workspace = elastic_full_workspace;
         const size_t bytes = elastic_cells ? elastic_cache_size(mctx.get(), workspace) : cparams.moe_cache_size;
         moe_cache = std::make_unique<llama_moe_cache>(model, false, backend_ptrs, backend_buft, bytes, cparams.moe_cache_cpu_share, workspace);
     }
