@@ -12,6 +12,16 @@ With the CUDA backend and host experts that are loaded into pinned memory (`-lm 
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
+### Balancing FlashNext cache misses
+
+For the single-CUDA FlashNext layout (512 experts, top 10, width 2560), `LLAMA_MOE_REUSE=1` with a CPU share strictly between 0 and 1 enables dynamic scheduling. Use `LLAMA_MOE_BALANCE=0` to restore fixed scheduling and the reserved zero slots. Cache tracing selects the fixed path for replay.
+
+After the cache fills, the planner counts how many rows use each missing expert in a batch of 2 to 8 tokens. An upload serves every row using that expert. CPU execution pays for each row. The planner estimates both costs for each split and minimizes the longer side, with repeated experts first in the upload order. Coefficients come from pinned IQ weights on Zen 5 and PCIe 4 x16. The policy uses actual routes and expert sizes, without measuring device speeds at runtime.
+
+Each group of layers with the same expert layout can deviate from its cumulative fixed-share quota by at most one token's worth of assignments. Later windows account for the difference. Other batch sizes keep the fixed quota. CUDA skips CPU routes via an ID of -1 in the device map. The host cache never treats a skip ID as a resident slot. The usual MMQ guard slot remains allocated.
+
+With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.

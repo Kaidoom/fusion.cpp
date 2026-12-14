@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-balance.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -263,7 +264,7 @@ struct moe_cache_lru {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
         }
-        const bool rank_pairs = prefer_reused && n_tokens > 1 && n_tokens <= 8;
+        const bool rank_pairs = prefer_reused && n_tokens > 1 && n_tokens <= llama_moe_balance::max_tokens;
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
@@ -1001,6 +1002,7 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        llama_moe_balance policy;
 
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
         // a graph looks up all the layers of the group on one side: the host (lru and the slot maps) or the device
@@ -1029,6 +1031,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        size_t expert_bytes = 0;
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -1055,6 +1058,9 @@ struct llama_moe_cache::impl {
     int32_t n_expert_used;
 
     bool balance = false;
+    size_t balanced = 0;
+    size_t to_cpu = 0;
+    size_t to_gpu = 0;
     bool report = false;
     int64_t wait_us = 0;
     size_t calls = 0;
@@ -1286,6 +1292,10 @@ struct llama_moe_cache::impl {
             }
         }
 
+        if (balance && !no_alloc) {
+            LLAMA_LOG_INFO("%s: dynamic CPU/GPU expert scheduling enabled, %.1f%% CPU target, CUDA skips CPU routes\n", __func__, 100.0*cpu_share);
+        }
+
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
@@ -1388,6 +1398,7 @@ struct llama_moe_cache::impl {
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    l.expert_bytes += l.experts[ip]->nb[2];
                     ggml_tensor * bank   = g.banks[ip];
                     ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
@@ -1651,6 +1662,9 @@ struct llama_moe_cache::impl {
             download(g);
         }
         log_stats();
+        if (balanced > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: %zu dynamic plans, %zu misses moved to CPU, %zu to GPU vs fixed share\n", balanced, to_cpu, to_gpu);
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -2039,7 +2053,17 @@ struct llama_moe_cache::impl {
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
-            return (size_t) (acc >> 16);
+            const size_t quota = acc >> 16;
+            if (!balance || share_q == 0 || n_miss == 0 || n_tokens < 2 || n_tokens > llama_moe_balance::max_tokens || n_used != n_expert_used) {
+                return quota;
+            }
+            const size_t host = g.policy.choose(g.lru.misses, g.lru.frequency, l.expert_bytes, (int) n_tokens, n_used, (int) quota);
+            if (report) {
+                ++balanced;
+                to_cpu += host > quota ? host - quota : 0;
+                to_gpu += quota > host ? quota - host : 0;
+            }
+            return host;
         };
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
@@ -2162,6 +2186,7 @@ struct llama_moe_cache::impl {
     // empty the slots of group g
     void reset_group(group & g) {
         g.lru.reset_slots(g.n_slots);
+        g.policy = {};
         reset_layers(g, g.layers);
     }
 
