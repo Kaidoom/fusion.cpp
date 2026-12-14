@@ -22,6 +22,14 @@ Each group of layers with the same expert layout can deviate from its cumulative
 
 With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
 
+### Uploading CPU expert results
+
+Each CPU expert batch contains one row per selected route, including zero rows for work assigned to the GPU. For FlashNext on NVIDIA Ada (SM 89), the CUDA backend reads the active rows directly from mapped, pinned host memory and writes zeros for the skipped rows on the device. The merged tensor keeps its original row order and F32 precision. This changes only the return of CPU results. The expert weights, cache replacement policy and CPU share stay the same.
+
+The fast path handles 2,560 values per row, ten routes per token and one to three tokens. A single token uses it for up to five active rows. Two or three tokens use it for up to two thirds of the rows. Denser batches, pageable buffers, evaluation callbacks and unsupported layouts use the regular transfer. The route IDs must still be live when the scheduler starts the copy.
+
+Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.

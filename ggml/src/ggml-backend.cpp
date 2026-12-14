@@ -1206,6 +1206,8 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+using ggml_backend_set_mmid_rows_async_t = bool (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *);
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1279,6 +1281,7 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_set_mmid_rows_async_t set_mmid_rows[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     const void * prefetched_data[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
@@ -2249,6 +2252,16 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+        const auto set_rows = sched->set_mmid_rows[split_backend_id];
+        if (set_rows && input->op == GGML_OP_MUL_MAT_ID && !sched->callback_eval && split > sched->splits &&
+                (input->flags & GGML_TENSOR_FLAG_INPUT) == 0) {
+            // Read the route IDs only immediately after their consumer. A later CPU node can reuse their storage.
+            const auto & prev = split[-1];
+            if (sched->backends[prev.backend_id] == input_backend && prev.graph.n_nodes > 0 &&
+                    prev.graph.nodes[prev.graph.n_nodes - 1] == input && set_rows(split_backend, input, input_cpy)) {
+                return true;
+            }
+        }
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2590,6 +2603,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        if (sched->fast_async_host_input[b] && sched->n_copies == 1) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[b]));
+            if (reg) {
+                sched->set_mmid_rows[b] = (ggml_backend_set_mmid_rows_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_mmid_rows_async");
+            }
+        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

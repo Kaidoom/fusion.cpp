@@ -755,6 +755,76 @@ static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst
     return false;
 }
 
+// Reuse one split copy across dense, sparse and empty batches. A skipped row must not retain the previous value.
+static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
+    constexpr int width = 2560;
+    constexpr int used = 10;
+    constexpr int tokens = 3;
+    constexpr int rows = used*tokens;
+    constexpr int k = 32;
+    constexpr size_t graph_size = 64;
+
+    ggml_context_ptr data(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * weights = ggml_new_tensor_3d(data.get(), GGML_TYPE_F32, k, width, 2);
+    ggml_tensor * x = ggml_new_tensor_3d(data.get(), GGML_TYPE_F32, k, used, tokens);
+    ggml_tensor * ids = ggml_new_tensor_2d(data.get(), GGML_TYPE_I32, used, tokens);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(data.get(), cpu));
+    GGML_ASSERT(buf != nullptr);
+
+    std::vector<float> w(2*width*k, 0.0f);
+    for (int j = 0; j < width; ++j) {
+        w[j*k + j%k] = 1.0f;
+        w[(width + j)*k + j%k] = -1.0f;
+    }
+    ggml_backend_tensor_set(weights, w.data(), 0, ggml_nbytes(weights));
+
+    const size_t size = graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+    ggml_context_ptr ctx(ggml_init({ size, nullptr, true }));
+    ggml_backend_sched_ptr sched = create_test_scheduler({ gpu, cpu }, graph_size, use_device_host_buft);
+    ggml_tensor * experts = ggml_mul_mat_id(ctx.get(), weights, x, ids);
+    ggml_tensor * out = ggml_scale(ctx.get(), experts, 2.0f);
+    if (!backend_supports_op(gpu, out) || !backend_supports_op(cpu, experts)) {
+        return skip("requires device scale and CPU mul_mat_id");
+    }
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_sched_set_tensor_backend(sched.get(), experts, cpu);
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, gpu);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return fail("failed to allocate expert copy graph");
+    }
+
+    std::vector<float> input(rows*k);
+    std::vector<float> result(rows*width);
+    int32_t route[rows];
+    int pass = 0;
+    for (uint32_t mask : { 0x3fffffffu, 0x15555555u, 0x2aaaaaaau, 0x20000001u, 0u, 0x01020408u }) {
+        ++pass;
+        for (int i = 0; i < rows; ++i) {
+            route[i] = (mask & (1u << i)) ? (i + pass)%2 : -1;
+            for (int j = 0; j < k; ++j) {
+                input[i*k + j] = float(i*k + j + pass);
+            }
+        }
+        ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(ids, route, 0, ggml_nbytes(ids));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute expert copy graph");
+        }
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+        for (int i = 0; i < rows; ++i) {
+            for (int j = 0; j < width; ++j) {
+                const float expected = route[i] < 0 ? 0.0f : (route[i] == 0 ? 2.0f : -2.0f)*input[i*k + j%k];
+                if (result[i*width + j] != expected) {
+                    return fail("pass %d row %d column %d: got %f, expected %f", pass, i, j, result[i*width + j], expected);
+                }
+            }
+        }
+    }
+    return TEST_OK;
+}
+
 // host weights read by every pass, like the weights of a looped layer
 // each split must get its own copy: one copy callback per split, and the compute buffer does not grow with the passes
 static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len) {
@@ -1489,6 +1559,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            case_begin("test_expert_result_copy %-8s", name_backend);
+            case_end(test_expert_result_copy(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

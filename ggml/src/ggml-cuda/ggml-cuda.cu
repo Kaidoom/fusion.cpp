@@ -3036,6 +3036,62 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void upload_mmid_rows(const uint4 * __restrict__ src, uint4 * __restrict__ dst, uint32_t mask) {
+    const int row = blockIdx.y;
+    const int i = (row*gridDim.x + blockIdx.x)*blockDim.x + threadIdx.x;
+    dst[i] = (mask & (1u << row)) ? src[i] : make_uint4(0, 0, 0, 0);
+}
+
+static bool ggml_backend_cuda_set_mmid_rows_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    // FlashNext decode and verification on Ada. One bit per expert row, in token order.
+    if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_ADA_LOVELACE ||
+            src->type != GGML_TYPE_F32 || src->ne[0] != 2560 || src->ne[1] != 10 || src->ne[2] < 1 || src->ne[2] > 3 || src->ne[3] != 1 ||
+            src->src[3] || src->src[4] || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
+            !ggml_cuda_is_aligned(src, alignof(uint4)) || !ggml_cuda_is_aligned(dst, alignof(uint4)) ||
+            !src->buffer || ggml_backend_buffer_get_type(src->buffer) != ggml_backend_cuda_host_buffer_type() ||
+            !dst->buffer || ggml_backend_buffer_get_type(dst->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+
+    const auto * ids = src->src[2];
+    const int rows = src->ne[1]*src->ne[2];
+    if (!ids || !ids->data || !ids->buffer || !ggml_backend_buffer_is_host(ids->buffer) ||
+            ids->type != GGML_TYPE_I32 || ggml_nelements(ids) != rows || !ggml_is_contiguous(ids)) {
+        return false;
+    }
+
+    const auto * route = (const int32_t *) ids->data;
+    uint32_t mask = 0;
+    int active = 0;
+    for (int i = 0; i < rows; ++i) {
+        if (route[i] != -1) {
+            mask |= 1u << i;
+            ++active;
+        }
+    }
+    // A regular copy wins on dense results, especially for a single token.
+    if (active > (rows == 10 ? 5 : rows*2/3)) {
+        return false;
+    }
+
+    ggml_cuda_set_device(ctx->device);
+    void * mapped = nullptr;
+    if (cudaHostGetDevicePointer(&mapped, src->data, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+
+    // The scheduler waits for this stream before the CPU can reuse the result buffer.
+    constexpr int threads = 64;
+    const dim3 grid(src->nb[1]/(threads*sizeof(uint4)), rows);
+    upload_mmid_rows<<<grid, threads, 0, ctx->stream()>>>((const uint4 *) mapped, (uint4 *) dst->data, mask);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -4943,6 +4999,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *)ggml_backend_cuda_comm_init_rank;
     }
 #endif // GGML_USE_NCCL
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_set_mmid_rows_async") == 0 && ggml_cuda_env_int("GGML_CUDA_MOE_SPARSE_UPLOAD", 1) != 0) {
+        return (void *) ggml_backend_cuda_set_mmid_rows_async;
+    }
+#endif
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }
