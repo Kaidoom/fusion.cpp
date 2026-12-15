@@ -3274,7 +3274,8 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     struct ggml_tensor * dst = graph->nodes[output];
     const struct ggml_tensor * in = a->src[1];
     const struct ggml_tensor * ids = a->src[2];
-    if (ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || act->src[0] != a || act->src[1] != b ||
+    // The fused path keeps gate, up and SwiGLU in F32. Preserve rounding for BF16 intermediates.
+    if (act->type != GGML_TYPE_F32 || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || act->src[0] != a || act->src[1] != b ||
             dst->src[1] != act || b->src[1] != in || b->src[2] != ids || dst->src[2] != ids ||
             a->src[3] || b->src[3] || dst->src[3] || a->src[4] || b->src[4] || dst->src[4] ||
             in->type != GGML_TYPE_F32 || in->ne[1] != 1 || in->ne[3] != 1 || !ggml_is_contiguous(in) ||
