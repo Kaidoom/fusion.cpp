@@ -24,6 +24,14 @@ Each group of layers with the same expert layout can deviate from its cumulative
 
 With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
 
+### FlashNext IQ3_S layer budgets
+
+With dynamic scheduling, an 80% CPU miss share and borrowed prefill space, the 48-layer FlashNext IQ3_S layout can use a different split of persistent VRAM. Set `LLAMA_MOE_LAYER_BUDGET=0` to use the proportional split with all other scheduling settings unchanged. The server logs `applied FlashNext IQ3_S layer budgets` when the adjustment takes effect.
+
+The slot changes in `llama_moe_balance_slots` are a fixed profile calibrated on a Ryzen 9 9900X and RTX 4080 with two DFlash2 proposals. We replayed recorded expert selections with different pool capacities. The estimate compares CPU work for the missing rows with the cost of uploading and running the other experts. Pools that saved more time per extra byte received more slots. The normal eviction policy still chooses which experts occupy them.
+
+The allocator first fits the proportional cache, including its credit for borrowed space. It checks the first layer, layer count and size of an expert in each pool. The adjustment must fit the original allocation after alignment and padding. If a change exceeds a third of any pool or the new slots exceed its expert count, the entire cache keeps the proportional split. The original capacities still determine how many layers move into borrowed space, subject to the storage limits. The checks run again when the KV cache grows.
+
 ### Uploading CPU expert results
 
 Each CPU expert batch contains one row per selected route, including zero rows for work assigned to the GPU. For FlashNext on NVIDIA Ada (SM 89), the CUDA backend reads the active rows directly from mapped, pinned host memory and writes zeros for the skipped rows on the device. The merged tensor keeps its original row order and F32 precision. This changes only the return of CPU results. The expert weights, cache replacement policy and CPU share stay the same.

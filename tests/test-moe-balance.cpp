@@ -58,8 +58,66 @@ static bool test_quota() {
     return true;
 }
 
+static bool test_layer_budget() {
+    struct pool {
+        std::vector<int32_t> layers;
+        std::size_t bytes;
+        int32_t n_slots;
+    };
+    const std::vector<pool> original = {
+        { { 0, 7, 14, 16, 18, 22, 31, 33, 37, 38, 41, 42, 43, 46 }, 2176000, 322 },
+        { { 1, 8, 10, 13, 36 }, 1510400, 394 },
+        { { 2, 3, 4, 5, 6, 9, 11, 15, 19, 23, 24, 26, 32, 34, 39 }, 1971200, 1184 },
+        { { 12, 20, 30 }, 1715200, 236 },
+        { { 17, 25, 27, 28, 29, 35, 40, 44, 45 }, 2329600, 710 },
+        { { 21 }, 1868800, 78 },
+        { { 47 }, 2662400, 78 },
+    };
+    auto size = [](const pool & p, int32_t n) { return p.bytes*(n + 1); };
+    auto groups = original;
+    if (!llama_moe_balance_slots(groups, size)) {
+        return false;
+    }
+    const int32_t expected[] = { 386, 404, 1156, 254, 620, 100, 92 };
+    std::size_t before = 0;
+    std::size_t after = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].n_slots != expected[i]) {
+            return false;
+        }
+        before += size(original[i], original[i].n_slots);
+        after  += size(groups[i], groups[i].n_slots);
+    }
+    auto fallback = [](std::vector<pool> test, auto bytes) {
+        const auto saved = test;
+        return !llama_moe_balance_slots(test, bytes) &&
+               std::equal(test.begin(), test.end(), saved.begin(), [](const pool & a, const pool & b) {
+                   return a.n_slots == b.n_slots;
+               });
+    };
+    groups = original;
+    groups[4].n_slots = 95;
+    if (after > before || !fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups.back().n_slots = 510;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    ++groups.back().bytes;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups.pop_back();
+    return fallback(groups, size) && fallback(original, [&](const pool & p, int32_t n) {
+        return size(p, n) + (p.layers.front() == 0 && n > 360 ? 2*1024*1024 : 0);
+    });
+}
+
 int main() {
-    if (!test_cost() || !test_quota()) {
+    if (!test_cost() || !test_quota() || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
     }

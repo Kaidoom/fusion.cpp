@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <iterator>
 #include <vector>
 
 // One controller per group of layers with the same expert layout.
@@ -56,3 +58,50 @@ struct llama_moe_balance {
         return best;
     }
 };
+
+// FlashNext IQ3_S. Replay of captured routes estimates the time saved by one more slot in each pool.
+// Keep the proportional plan for other layouts or when a transfer would take too much of a pool.
+template<class Group, class Size>
+bool llama_moe_balance_slots(std::vector<Group> & groups, Size alloc_size) {
+    static constexpr struct {
+        int32_t     first;
+        std::size_t layers;
+        std::size_t bytes;
+        int32_t     delta;
+    } profile[] = {
+        // first layer, layer count, bytes per expert, change in slots
+        {  0, 14, 2176000,  64 },
+        {  1,  5, 1510400,  10 },
+        {  2, 15, 1971200, -28 },
+        { 12,  3, 1715200,  18 },
+        { 17,  9, 2329600, -90 },
+        { 21,  1, 1868800,  22 },
+        { 47,  1, 2662400,  14 },
+    };
+    if (groups.size() != std::size(profile)) {
+        return false;
+    }
+
+    std::size_t before = 0;
+    std::size_t after  = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto & g = groups[i];
+        const auto & p = profile[i];
+        if (g.layers.size() != p.layers || g.layers.front() != p.first ||
+                alloc_size(g, 1) - alloc_size(g, 0) != p.bytes ||
+                g.n_slots < 3*std::abs(p.delta) || g.n_slots + p.delta > int32_t(p.layers)*512) {
+            return false;
+        }
+        before += alloc_size(g, g.n_slots);
+        after  += alloc_size(g, g.n_slots + p.delta);
+    }
+
+    // Count alignment, scales and guard slots before changing any bank.
+    if (after > before) {
+        return false;
+    }
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        groups[i].n_slots += profile[i].delta;
+    }
+    return true;
+}

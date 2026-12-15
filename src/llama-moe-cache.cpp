@@ -1028,6 +1028,7 @@ struct llama_moe_cache::impl {
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        int32_t split_slots = 0; // proportional share before adjusting persistent banks
         moe_cache_lru lru;
         llama_moe_balance policy;
         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
@@ -1351,8 +1352,6 @@ struct llama_moe_cache::impl {
         // The borrowed slots are invalidated by host lookups when a prefill reuses their storage.
         const bool in_graph = borrow_n_tokens == 0 && cpu_share == 0.0f && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
-        std::vector<size_t> n_tensors(devices.size(), 0);
-        size_t n_tensors_host = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -1373,8 +1372,26 @@ struct llama_moe_cache::impl {
                 }
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
+            }
+            g.split_slots = g.n_slots;
+        }
+
+        const char * weighted = getenv("LLAMA_MOE_LAYER_BUDGET");
+        if (balance && borrower && n_layer_main == 48 && cpu_share == 0.8f && (!weighted || atoi(weighted) == 1) &&
+                std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.ref[0]->ne[2] == 512; })) {
+            const bool applied = llama_moe_balance_slots(groups, alloc_size);
+            if (applied && !no_alloc) {
+                LLAMA_LOG_INFO("%s: applied FlashNext IQ3_S layer budgets\n", __func__);
+            }
+        }
+
+        std::vector<size_t> n_tensors(devices.size(), 0);
+        size_t n_tensors_host = 0;
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
                 continue;
             }
+            const int32_t n_expert = g.ref[0]->ne[2];
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -2281,7 +2298,8 @@ struct llama_moe_cache::impl {
             return false;
         }
         const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, (int64_t) n_layers*n_expert);
-        const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/((double) gs.n_slots + n_fit)));
+        // Extra persistent slots should benefit the same layers after the workspace split.
+        const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/((double) gs.split_slots + n_fit)));
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
         const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
         if (n_fit < n_min || n_move < 1) {
