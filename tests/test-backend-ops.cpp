@@ -5534,6 +5534,33 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 };
 
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
+struct test_hc_down_inject : public test_case {
+    const int64_t n_tokens;
+    const int     offset;
+    const bool    shared;
+
+    test_hc_down_inject(int64_t n_tokens, int offset = 0, bool shared = false)
+        : n_tokens(n_tokens), offset(offset), shared(shared) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_DOWN_INJECT"; }
+
+    std::string vars() override { return VARS_TO_STR3(n_tokens, offset, shared); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t) override { return 1e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 10240, 324);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 10240, n_tokens);
+        ggml_tensor * mm     = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * scaled = ggml_scale(ctx, mm, 0.25f);
+        ggml_tensor * view   = ggml_view_2d(ctx, scaled, 320, n_tokens, scaled->nb[1], offset*sizeof(float));
+        ggml_tensor * out    = ggml_concat(ctx, ggml_silu(ctx, view), scaled, 0);
+        return shared ? ggml_concat(ctx, out, mm, 0) : out;
+    }
+};
+
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -13325,6 +13352,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : {1, 256, 336, 512, 513, 1024, 2048}) {
         test_cases.emplace_back(new test_dsv4_hc_comb(n_tokens, 20));
     }
+
+    test_cases.emplace_back(new test_hc_down_inject(3));
+    test_cases.emplace_back(new test_hc_down_inject(3, 4));
+    test_cases.emplace_back(new test_hc_down_inject(3, 0, true));
+    test_cases.emplace_back(new test_hc_down_inject(4));
 
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));

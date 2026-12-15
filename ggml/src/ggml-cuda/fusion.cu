@@ -1935,6 +1935,46 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+    const ggml_tensor * mm = graph->nodes[i];
+    if (mm->ne[0] != 324 || mm->ne[1] != 3 || mm->src[0]->ne[0] != 10240 ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i + 1, i + 3 })) {
+        return 0;
+    }
+
+    const ggml_tensor * w      = mm->src[0];
+    const ggml_tensor * x      = mm->src[1];
+    ggml_tensor *       scaled = graph->nodes[i + 1];
+    const ggml_tensor * view   = graph->nodes[i + 2];
+    ggml_tensor *       silu   = graph->nodes[i + 3];
+    if (scaled->src[0] != mm || view->src[0] != scaled || silu->src[0] != view ||
+            ggml_get_op_params_f32(scaled, 0) != 0.25f || ggml_get_op_params_f32(scaled, 1) != 0.0f ||
+            view->data != scaled->data || view->ne[0] != 320 || view->ne[1] != 3 || !ggml_is_matrix(view) ||
+            view->nb[1] != 324*sizeof(float) || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return 0;
+    }
+
+    const auto & device = ggml_cuda_info().devices[ctx->device];
+    if (device.cc != GGML_CUDA_CC_ADA_LOVELACE || w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 ||
+            mm->type != GGML_TYPE_F32 || !ggml_is_matrix(w) || !ggml_is_matrix(x) || !ggml_is_matrix(mm) ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(scaled) || !ggml_is_contiguous(silu) ||
+            !ggml_cuda_is_aligned(x, sizeof(float2)) || ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
+            ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(ctx->device) ||
+            !ggml_cuda_should_use_mmvf(w, x->type, mm->type, device.cc, device.warp_size, 3, false)) {
+        return 0;
+    }
+
+    if (ggml_cuda_tensors_overlap(scaled, silu) || ggml_cuda_tensors_overlap(w, scaled) || ggml_cuda_tensors_overlap(x, scaled) ||
+            ggml_cuda_tensors_overlap(w, silu) || ggml_cuda_tensors_overlap(x, silu)) {
+        return 0;
+    }
+
+    ggml_cuda_op_hc_down_inject(*ctx, mm, scaled, silu);
+    return 3;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -1942,6 +1982,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_hc_down_inject(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+#endif
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {

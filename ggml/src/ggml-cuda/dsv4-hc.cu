@@ -1,8 +1,73 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "unary.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// FlashNext: two BF16 rows per block, one input pair per thread for each of three tokens.
+static __global__ void hc_down_inject(
+        const nv_bfloat162 * __restrict__ w, const float2 * __restrict__ x,
+        float * __restrict__ scaled, float * __restrict__ silu) {
+    constexpr int pairs = 10240/2;
+    constexpr int threads = 256;
+    constexpr int warps = threads/32;
+    const int row = 2*blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float sums[2][3] = {};
+#pragma unroll 4
+    for (int k = tid; k < pairs; k += threads) {
+        const float2 inputs[3] = { x[k], x[pairs + k], x[2*pairs + k] };
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float2 weight = __bfloat1622float2(w[(row + r)*pairs + k]);
+#pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                sums[r][t] += weight.x * inputs[t].x;
+                sums[r][t] += weight.y * inputs[t].y;
+            }
+        }
+    }
+
+    // Preserve MMVF's reduction order. All six sums share a single block barrier.
+    __shared__ float partial[2][3][warps];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {
+            const float v = warp_reduce_sum<32, true>(sums[r][t]);
+            if (tid % 32 == 0) {
+                partial[r][t][tid/32] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        const int r = tid/32;
+        const int t = (tid % 32)/warps;
+        const float v = t < 3 ? partial[r][t][tid % warps] : 0.0f;
+        const float value = warp_reduce_sum<warps, true>(v)*0.25f + 0.0f;
+        if (t < 3 && tid % warps == 0) {
+            // Keep all 324 scaled rows for readers of the injection weights.
+            scaled[t*324 + row + r] = value;
+            if (row + r < 320) {
+                silu[t*320 + row + r] = ggml_cuda_op_silu_single(value);
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_hc_down_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * scaled, ggml_tensor * silu) {
+    const ggml_cuda_kernel_launch_params params(dim3(324/2), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hc_down_inject, params,
+            static_cast<const nv_bfloat162 *>(mm->src[0]->data), static_cast<const float2 *>(mm->src[1]->data),
+            static_cast<float *>(scaled->data), static_cast<float *>(silu->data));
+}
+#endif
 
 static constexpr int DSV4_HC = 4;
 
