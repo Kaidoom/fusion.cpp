@@ -1,103 +1,116 @@
-# llama.cpp
+# fusion.cpp
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+**Run mixture-of-experts (MoE) models larger than your GPU memory.** Fusion is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that keeps the GGUF format, native chat templates and OpenAI-compatible `llama-server` API.
 
-<div align="center">
+Fusion keeps frequently used experts in VRAM and the remaining weights in system RAM. On a cache miss, the CPU can run the missing expert while the GPU processes other experts. If several tokens need the same expert, uploading it once over PCIe can be faster. Fusion uses the actual routes in each batch to decide which work to move.
 
-<b>LLM inference in C/C++</b>
+[Build](#build-with-cuda) | [Run a model](#run-a-model) | [FlashNext example](#flashnext-on-a-16-gb-gpu) | [Measurements](#measurements) | [MoE cache guide](docs/moe-cache.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+## What Fusion changes
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+Use [`master`](https://github.com/Kaidoom/fusion.cpp/tree/master) for the stable build. The [`experimental`](https://github.com/Kaidoom/fusion.cpp/tree/experimental) branch adds separate CUDA graphs for the two DFlash2 passes and removes intermediate copies in the draft convolutions and token selector.
 
-</div>
+- **Cache sizing.** `--moe-cache-fit` estimates how much VRAM is available for experts after accounting for the model, context, compute buffers and requested headroom. With DFlash2, it measures the target and drafter together, including shared tensors and the buffer that carries target features.
+- **Expert scheduling.** For supported FlashNext layouts, the scheduler accounts for the size of each missing expert and how many tokens need it. CUDA can skip routes assigned to the CPU. On Ada GPUs, short verification batches can transfer just the active CPU results.
+- **Memory reuse.** FlashNext can use idle prompt-processing buffers and space reserved for future KV cache growth to hold more experts during short conversations. As the context grows, Fusion gives space back to the KV cache. The configured context limit stays the same.
+- **Speculative decoding.** Qwen4-35B-A3B DFlash2 drafts can use the mixed attention input they were trained on. Fusion honors the draft's feature-source metadata and handles older checkpoints that omit it.
 
-## Description
+The most specialized paths target one NVIDIA GPU, one active sequence and the FlashNext layout with 512 experts and 10 active experts per token. Other models and hardware can use the usual llama.cpp paths. See the [cache guide](docs/moe-cache.md) for the exact conditions and controls.
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+## Build with CUDA
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+You need CMake, Ninja and a C++ compiler supported by your CUDA toolkit. This example targets an RTX 4080. For another GPU, change `89` to its CUDA architecture or omit the architecture option for automatic selection.
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+git clone https://github.com/Kaidoom/fusion.cpp.git
+cd fusion.cpp
+cmake -S . -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build --target llama-server --parallel
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+To build the experimental branch, run `git switch experimental` after cloning and before running CMake. Check that `build/bin/llama-server --help` lists `--moe-cache-fit`. The [build guide](docs/build.md) covers other platforms and backends.
 
-## Documentation
+## Run a model
 
-#### Tools
+Start with a local MoE GGUF. Replace the example path with your model. For a standard split GGUF, point to the first shard and keep the others alongside it.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+```sh
+build/bin/llama-server --model /models/model.gguf \
+    --host 127.0.0.1 --port 8080 --parallel 1 \
+    --ctx-size 8192 --flash-attn on \
+    --moe-cache-fit --fit-target 1536
+```
 
-#### Development
+Open [the chat UI](http://127.0.0.1:8080) or query [the models endpoint](http://127.0.0.1:8080/v1/models). The [server guide](tools/server/README.md) covers the OpenAI-compatible API, multimodal input and request options.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+Check the startup log for the selected cache size and CPU share. A model that already fits in VRAM may need no expert cache. `--fit-target` is a startup estimate in MiB. Increase it if another application needs VRAM. Set `--moe-cache-mib` to request a specific cache size.
 
-## Contributing
+## FlashNext on a 16 GB GPU
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+This example enables the opt-in scheduling and memory features for Qwen3.8-Flash-Next. Allow enough system RAM for the host weights. The test server used about 76 GiB of resident memory. Replace the three GGUF paths with the main weights, the matching extra shard and the DFlash2 draft for the same model. The `--ple` option supplies the additional GGUF shard explicitly. Omit that option and its path when the loader discovers every required shard automatically.
 
-## Acknowledgements
+```sh
+env LLAMA_MOE_REUSE=1 LLAMA_MOE_BORROW=1 LLAMA_MOE_ELASTIC=1 \
+    LLAMA_MOE_STAGED=1 LLAMA_MOE_SHARED=1 GGML_CPU_SPARSE_FFN=1 \
+    LLAMA_MOE_STATS=1 OMP_PLACES=cores OMP_PROC_BIND=close \
+    build/bin/llama-server \
+    --model /models/flashnext.gguf --ple /models/flashnext-extra.gguf \
+    --model-draft /models/flashnext-dflash2.gguf \
+    --host 127.0.0.1 --port 8080 --parallel 1 \
+    --gpu-layers all --cpu-moe --override-tensor '^token_embd\.weight=CPU' \
+    --load-mode none --lazy-mode off --fit off --fit-target 1500 \
+    --moe-cache-fit --moe-cache-cpu-share 0.8 \
+    --ctx-size 131076 --batch-size 4096 --ubatch-size 4096 \
+    --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+    --spec-type draft-dflash2 --spec-draft-ngl all --spec-draft-n-max 2 \
+    --spec-draft-n-ubatch 256 --spec-draft-sampling probabilistic \
+    --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 \
+    --jinja --reasoning on --reasoning-effort medium --reasoning-budget 32768 \
+    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
+```
+
+`--fit off` disables the general layer fitter. The separate MoE fitter still sizes the expert cache. The CPU share of 0.8 applies to **cache misses** after the cache fills. The scheduler can adjust individual batches around that target. Try `LLAMA_MOE_BALANCE=0` for a fixed-share comparison.
+
+For Qwen4-35B-A3B on the same machine, the best balance in our tests used a GPU-resident input embedding table, CPU share 0, a 1,728 MiB fit target and a maximum of three draft tokens. The FlashNext environment switches are unnecessary for that setup.
+
+## Measurements
+
+We tested on an RTX 4080 16 GB, Ryzen 9 9900X and 128 GB of DDR5, using Linux, CUDA 13.5, GCC 16 and a Release build targeting SM 89. Both models used GSQ-RCO IQ3_S weights, Q8 K/V and probabilistic DFlash2 with Q4 K/V. The table shows mean **decode** speed for a single request at a time.
+
+| Model | DFlash2 draft | Max draft tokens | Reasoning | Stable | Experimental |
+|---|---|---:|---|---:|---:|
+| Qwen4-35B-A3B | Q4_K_M | 3 | High | 170.0 tokens/s | 174.8 tokens/s |
+| Qwen3.8-Flash-Next | Q4_0 | 2 | Medium | 86.7 tokens/s | 87.8 tokens/s |
+
+Stable averages six 1,024-token responses per model. Experimental averages three. All used the same short C++ coding prompt, temperature 1.0, top-p 0.95, top-k 20 and a 32,768-token reasoning budget. The server was configured for 131,076 tokens. The prompt did not fill that window. Model loading and prompt processing are excluded.
+
+These are observations from one machine. The Stable FlashNext runs used a fixed expert-cache request of 3,550 MiB. Other runs used automatic fitting. In a separate comparison with the cache size held constant, the Experimental changes reduced Qwen4 draft time from 1.855 to 1.545 ms per round. FlashNext spent less time drafting too, but its overall speed varied enough that we could not establish a consistent gain.
+
+<details>
+<summary>Benchmark prompt</summary>
+
+> Write a complete C++20 implementation of a bounded thread pool with worker threads, a synchronized job queue, graceful shutdown, futures for submitted work, and detailed comments explaining the design. Be thorough and continue until the token limit if necessary.
+
+</details>
+
+## Credits and documentation
+
+Fusion builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [ggml](https://github.com/ggml-org/ggml). It incorporates [Aman Gupta's MoE cache fitting work](https://github.com/ggml-org/llama.cpp/pull/34318), adapts [Gaurav Garg's workspace reuse approach](https://github.com/ggml-org/llama.cpp/pull/33473) and draws on [Qwen4 DFlash2 feature capture](https://github.com/ggml-org/llama.cpp/pull/33695). [tandem.cpp](https://github.com/ewhacc/tandem.cpp) and [Basalt-RTX40](https://github.com/FahadAlAlawi/Basalt-RTX40) inspired the focus on hybrid inference.
+
+When reporting performance, include the commit, hardware, model quantization, context length, prompt length and launch options. Remove tokens and private paths from logs before sharing.
+
+[MIT license](LICENSE) | [Model support](docs/models.md) | [CLI](tools/cli/README.md) | [Speculative decoding](docs/speculative.md) | [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
+
+<details>
+<summary>Third-party libraries</summary>
 
 - [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
 - [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+</details>
