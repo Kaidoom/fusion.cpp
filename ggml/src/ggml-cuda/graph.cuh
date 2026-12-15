@@ -52,6 +52,7 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    int moe_join = -1;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -214,6 +215,12 @@ struct ggml_cuda_concurrent_event {
 };
 
 struct ggml_cuda_stream_context {
+    // Join the upload stream at the first matmul that consumes newly filled slots.
+    int moe_join = -1;
+    cudaStream_t moe_stream = nullptr;
+    cudaEvent_t moe_ready = nullptr;
+    const ggml_cgraph * moe_graph = nullptr;
+
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
 
     void reset() {

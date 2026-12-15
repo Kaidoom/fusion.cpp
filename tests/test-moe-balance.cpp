@@ -3,6 +3,28 @@
 #include <cstdio>
 #include <random>
 
+static bool test_split_slots() {
+    struct route { int32_t expert, slot; };
+    const int32_t slots[] = { 6, 0, 4, 2, 1 };
+    const std::vector<route> cpu = { { 0, -1 } };
+    const std::vector<route> fills = { { 1, 0 }, { 3, 2 } };
+    int32_t maps[10];
+    llama_moe_split_slots(maps, slots, 5, cpu, fills);
+    const int32_t expected[] = { -1, -1, -1, 0, 4, -1, -1, 2, 1, -1 };
+    if (!std::equal(std::begin(maps), std::end(maps), expected)) {
+        return false;
+    }
+
+    // The next call reuses the same map with all hits.
+    llama_moe_split_slots<route>(maps, slots, 5, {}, {});
+    for (int i = 0; i < 5; ++i) {
+        if (maps[2*i] != slots[i] || maps[2*i + 1] != -1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_cost() {
     const std::vector<int32_t> misses = { 7, 0, 4, 1, 3, 6 };
     const std::vector<uint32_t> once(8, 1);
@@ -117,7 +139,7 @@ static bool test_layer_budget() {
 }
 
 int main() {
-    if (!test_cost() || !test_quota() || !test_layer_budget()) {
+    if (!test_split_slots() || !test_cost() || !test_quota() || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
     }

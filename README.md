@@ -74,6 +74,8 @@ env LLAMA_MOE_REUSE=1 LLAMA_MOE_BORROW=1 LLAMA_MOE_ELASTIC=1 \
 
 `--fit off` disables the general layer fitter. The separate MoE fitter still sizes the expert cache. The CPU share of 0.8 applies to **cache misses** after the cache fills. The scheduler can adjust individual batches around that target. Try `LLAMA_MOE_BALANCE=0` for a fixed-share comparison.
 
+On one Ada GPU with CUDA 12 or later, try `--moe-cache-cpu-share 0.75` for FlashNext IQ3_S. With the settings above, both 0.75 and 0.8 let Fusion compute cached experts while a separate CUDA stream uploads missing weights. This path handles three-token batches, including verification of two drafts. Look for `overlapping CUDA expert uploads with cached routes` in the server log. Set `GGML_CUDA_MOE_OVERLAP=0` to compare with serial uploads at the same CPU share.
+
 For Qwen4-35B-A3B on the same machine, the best balance in our tests used a GPU-resident input embedding table, CPU share 0, a 1,728 MiB fit target and a maximum of three draft tokens. The FlashNext environment switches are unnecessary for that setup.
 
 ## Measurements

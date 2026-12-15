@@ -7,6 +7,23 @@
 #include <iterator>
 #include <vector>
 
+// plan() has already installed the new slots. Hide them from the first pass and skip CPU routes in both.
+template<class Fill>
+inline void llama_moe_split_slots(int32_t * dst, const int32_t * slots, std::size_t n,
+        const std::vector<Fill> & cpu, const std::vector<Fill> & fills) {
+    for (std::size_t i = 0; i < n; ++i) {
+        dst[2*i]     = slots[i];
+        dst[2*i + 1] = -1;
+    }
+    for (const auto & f : cpu) {
+        dst[2*f.expert] = -1;
+    }
+    for (const auto & f : fills) {
+        dst[2*f.expert]     = -1;
+        dst[2*f.expert + 1] = f.slot;
+    }
+}
+
 // One controller per group of layers with the same expert layout.
 struct llama_moe_balance {
     static constexpr int max_tokens = 8;
