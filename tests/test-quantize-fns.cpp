@@ -303,6 +303,53 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+// Exercise packed grid indices, signs and scales independently of the weight quantizer.
+static int test_vec_dot_iq_grid(bool verbose) {
+    int num_failed = 0;
+    for (ggml_type type : { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL }) {
+        const auto * cpu = ggml_get_type_traits_cpu(type);
+        const auto * act = ggml_get_type_traits_cpu(cpu->vec_dot_type);
+        const int block = ggml_blck_size(type);
+        const int n = 3*block;
+        const ggml_fp16_t one = ggml_fp32_to_fp16(1.0f);
+        std::vector<uint8_t> x(ggml_row_size(type, n));
+        std::vector<uint8_t> y(ggml_row_size(cpu->vec_dot_type, n));
+        std::vector<float> w(n), v(n);
+        for (int k = 0; k < 16; ++k) {
+            for (int j = 0; j < n; ++j) {
+                v[j] = (j*17 + k*3) % 15 - 7;
+            }
+            for (int b = 0; b < n/block; ++b) {
+                uint8_t * data = x.data() + b*ggml_type_size(type);
+                // Integer activations and unit scales make the reference sum exact.
+                v[b*block + k] = -127.0f;
+                std::memcpy(data, &one, sizeof(one));
+                // Sweep the 256 low indices, then invert the IQ3_S high bits.
+                for (size_t j = 0; j < ggml_type_size(type) - sizeof(one); ++j) {
+                    uint8_t value = (uint8_t) (73*j + 13*b + (type == GGML_TYPE_IQ4_NL ? k : 64*k));
+                    if (j >= 64 && (k & 4)) {
+                        value ^= 0xff;
+                    }
+                    data[sizeof(one) + j] = value;
+                }
+            }
+            act->from_float(v.data(), y.data(), n);
+            ggml_get_type_traits(type)->to_float(x.data(), w.data(), n);
+            const float expected = dot_product(w.data(), v.data(), n);
+            float actual = INFINITY;
+            cpu->vec_dot(n, &actual, 0, x.data(), 0, y.data(), 0, 1);
+            if (actual != expected) {
+                ++num_failed;
+                printf("%s grid %d: expected %f, got %f\n", ggml_type_name(type), k, expected, actual);
+            }
+        }
+    }
+    if (verbose || num_failed) {
+        printf("IQ grid dot products: %s\n", RESULT_STR[num_failed != 0]);
+    }
+    return num_failed;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -510,6 +557,7 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_vec_dot_iq_grid(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
