@@ -1289,7 +1289,62 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+bool llama_context::set_preselection(uint32_t k) {
+    if (!k && !cparams.preselect_k) {
+        return false;
+    }
+    auto * dev = model.dev_output();
+    if (k && (!dev || strncmp(ggml_backend_dev_name(dev), "CUDA", 4) != 0 ||
+              cparams.n_seq_max != 1 || cparams.n_outputs_max > 8 || k >= model.vocab.n_tokens() ||
+              cparams.embeddings || cparams.training || model.n_devices() != 1 ||
+              model.no_alloc() || !sampling.samplers.empty() || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR)) {
+        k = 0;
+    }
+    if (k && !preselection.buf) {
+        preselection.ctx.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+        auto * full = ggml_new_tensor_2d(preselection.ctx.get(), GGML_TYPE_F32, model.vocab.n_tokens(), cparams.n_outputs_max);
+        preselection.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(preselection.ctx.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!preselection.buf) {
+            LLAMA_LOG_WARN("%s: no space for fallback logits, keeping CPU selection\n", __func__);
+            return false;
+        }
+        cparams.preselect_logits = full;
+    }
+    if (cparams.preselect_k != k) {
+        cparams.preselect_k = k;
+        sched_need_reserve = true;
+    }
+    return k != 0;
+}
+
+void llama_context::read_full_logits() {
+    if (preselection.width) {
+        const size_t bytes = (size_t) n_outputs * model.vocab.n_tokens() * sizeof(float);
+        ggml_backend_tensor_get(cparams.preselect_logits, logits.data, 0, bytes);
+        preselection.width = 0;
+    }
+}
+
+uint32_t llama_context::get_preselection_ith(int32_t i, const llama_token ** ids, const float ** scores) {
+    if (!preselection.width || !output_swaps.empty()) {
+        return 0;
+    }
+    const size_t offset = output_resolve_row(i) * preselection.width;
+    *ids    = preselection.ids.data    + offset;
+    *scores = preselection.scores.data + offset;
+    return preselection.width;
+}
+
+bool llama_set_preselection(llama_context * ctx, uint32_t k) {
+    return ctx->set_preselection(k);
+}
+
+uint32_t llama_get_preselection_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** scores) {
+    return ctx->get_preselection_ith(i, ids, scores);
+}
+
 float * llama_context::get_logits() {
+    read_full_logits();
     output_reorder();
 
     return logits.data;
@@ -1325,6 +1380,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    read_full_logits();
     output_reorder();
 
     try {
@@ -2683,7 +2739,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (res->t_preselect_ids && n_outputs == n_outputs_all && ubatch.n_tokens == n_tokens_all) {
+            // Only a single ubatch can retain all rows in the fallback buffer.
+            preselection.width = cparams.preselect_k;
+            GGML_ASSERT(ggml_nbytes(res->t_preselect_ids)    <= preselection.ids.size    * sizeof(llama_token));
+            GGML_ASSERT(ggml_nbytes(res->t_preselect_scores) <= preselection.scores.size * sizeof(float));
+            auto copy = [&](ggml_tensor * t, void * dst) {
+                auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                ggml_backend_tensor_get_async(backend, t, dst, 0, ggml_nbytes(t));
+            };
+            copy(res->t_preselect_ids,    preselection.ids.data);
+            copy(res->t_preselect_scores, preselection.scores.data);
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2889,6 +2956,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    preselection.width = 0;
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -2935,6 +3003,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
+
+    // Keep the two small readbacks in the same pinned host allocation as the normal logits.
+    const size_t n_candidates = (size_t) cparams.preselect_k * n_outputs_max;
+    backend_float_count += n_candidates;
+    backend_token_count += n_candidates;
 
     if (output_ids.empty()) {
         // init, never resized afterwards
@@ -3003,6 +3076,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
         }
     }
+
+    preselection.ids = {(llama_token *) (base + offset), n_candidates};
+    offset += n_candidates * sizeof(llama_token);
+    preselection.scores = {(float *) (base + offset), n_candidates};
+    offset += n_candidates * sizeof(float);
 
     if (has_sampling) {
         sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
@@ -3087,6 +3165,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    if (!output_swaps.empty()) {
+        read_full_logits();
+    }
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();

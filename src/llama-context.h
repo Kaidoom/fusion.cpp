@@ -83,6 +83,8 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    bool set_preselection(uint32_t k);
+    uint32_t get_preselection_ith(int32_t i, const llama_token ** ids, const float ** scores);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -365,6 +367,16 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    struct {
+        ggml_context_ptr         ctx;
+        ggml_backend_buffer_ptr  buf;
+        buffer_view<llama_token> ids    = {};
+        buffer_view<float>       scores = {};
+        uint32_t width = 0;
+    } preselection;
+
+    void read_full_logits();
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

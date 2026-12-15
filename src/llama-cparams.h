@@ -8,6 +8,9 @@
 #define LLAMA_MAX_SEQ 256
 
 struct llama_cparams {
+    uint32_t preselect_k = 0;
+    ggml_tensor * preselect_logits = nullptr;
+
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;

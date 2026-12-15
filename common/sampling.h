@@ -52,6 +52,9 @@ void                    common_sampler_copy  (const struct common_sampler * src,
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
 
+// Number of GPU candidates needed for exact CPU top-k sampling, or zero for the full vocabulary.
+uint32_t common_sampler_preselect_k(const common_sampler * gsmpl, const llama_vocab * vocab);
+
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 

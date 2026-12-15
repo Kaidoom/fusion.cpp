@@ -1631,6 +1631,8 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_preselect_ids = nullptr;
+    t_preselect_scores = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -4796,6 +4798,25 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
+    if (cparams.preselect_k && samplers.empty() && res->t_logits && n_outputs > 0) {
+        auto * logits = res->t_logits;
+        const int64_t width = logits->ne[0];
+        if (logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits) &&
+                width == cparams.preselect_logits->ne[0] && logits->ne[1] == n_outputs &&
+                n_outputs <= cparams.preselect_logits->ne[1]) {
+            // Keep a full copy for constraints that can change between rows of the same verification batch.
+            auto * backup = ggml_view_2d(ctx0, cparams.preselect_logits, width, n_outputs, logits->nb[1], 0);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, logits, backup));
+
+            res->t_preselect_ids = ggml_top_k(ctx0, logits, cparams.preselect_k);
+            res->t_preselect_scores = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, logits, 1, width, n_outputs), res->t_preselect_ids);
+            ggml_set_output(res->t_preselect_ids);
+            ggml_set_output(res->t_preselect_scores);
+            ggml_build_forward_expand(gf, res->t_preselect_scores);
+        }
+        return;
+    }
+
     if (samplers.empty() || !res->t_logits) {
         return;
     }

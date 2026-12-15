@@ -106,6 +106,14 @@ See:
 
 - #27816, #30663
 
+### GPU top-k selection during verification
+
+With `--backend-sampling`, Fusion can use CUDA to select target candidates while the CPU handles the reasoning budget, grammar, final sampling and speculative acceptance. The server logs `GPU preselection` when it enables this path. To compare with CPU sampling, set `"backend_sampling": false` in the request.
+
+The fast path requires one CUDA device, one server slot, at most eight output rows per batch and a top-k value between 1 and 128. It applies to speculative requests with a reasoning budget or grammar. Requests for log probabilities, explicit token biases and active filters that change scores before top-k use the regular path.
+
+The GPU keeps a copy of the full scores for the current batch. This takes four bytes per vocabulary entry per reserved output row. A budget can force a token outside the shortlist even after earlier rows were accepted. Grammar-first sampling, grammar retries, tied scores and split batches can also use the full scores. A constraint never limits the available vocabulary to the GPU shortlist.
+
 ### DSpark (`draft-dspark`)
 
 [DSpark](https://arxiv.org/pdf/2607.05147) extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole

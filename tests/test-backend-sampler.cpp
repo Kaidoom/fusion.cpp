@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "../src/llama-ext.h"
 #include "common.h"
 #include "sampling.h"
 
@@ -2060,6 +2061,83 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+static void test_verification_preselection(const test_params & params) {
+    std::vector<llama_sampler_seq_config> configs;
+    test_context test_ctx(params, configs, 1, 4, 0, 4);
+    llama_context * ctx = test_ctx.ctx.get();
+    common_params_sampling sp;
+    sp.seed = 42;
+    sp.top_k = 8;
+    sp.reasoning_budget_start  = {1};
+    sp.reasoning_budget_end    = {{2}};
+    sp.reasoning_budget_tokens = 3;
+    auto count = [&](common_params_sampling config) {
+        common_sampler_ptr smpl(common_sampler_init(params.model.get(), config));
+        return common_sampler_preselect_k(smpl.get(), test_ctx.vocab);
+    };
+    const auto k = count(sp);
+    GGML_ASSERT(k >= 9);
+    auto altered = sp;
+    altered.penalty_present = 0.5f;
+    GGML_ASSERT(count(altered) == 0);
+    altered = sp;
+    altered.samplers = {COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K};
+    GGML_ASSERT(count(altered) == 0);
+    altered = sp;
+    altered.logit_bias = {{3, 1.0f}};
+    GGML_ASSERT(count(altered) == 0);
+    altered = sp;
+    altered.n_probs = 2;
+    GGML_ASSERT(count(altered) == 0);
+
+    if (!llama_set_preselection(ctx, k)) {
+        printf("skipping device preselection on unsupported backend or model\n");
+        return;
+    }
+
+    common_batch batch(ctx);
+    for (int i = 0; i < 4; ++i) {
+        batch.add(i + 1, i, 0, true);
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    llama_synchronize(ctx);
+
+    const llama_token * ids;
+    const float * scores;
+    GGML_ASSERT(llama_get_preselection_ith(ctx, 1, &ids, &scores) == k);
+    int32_t n_suppress = 0;
+    const llama_token * suppress = llama_vocab_get_suppress_tokens(test_ctx.vocab, &n_suppress);
+    llama_token forced = 0;
+    while (std::find(ids, ids + k, forced) != ids + k ||
+            (n_suppress && std::find(suppress, suppress + n_suppress, forced) != suppress + n_suppress)) {
+        ++forced;
+    }
+    GGML_ASSERT(forced < test_ctx.n_vocab);
+    sp.reasoning_budget_forced = {forced, 2};
+    common_sampler_ptr sampler(common_sampler_init(params.model.get(), sp));
+    common_sampler_accept(sampler.get(), 1, true);
+    const llama_token first = common_sampler_sample(sampler.get(), ctx, 0);
+
+    // A budget can force a token outside the shortlist between two rows of one decode.
+    GGML_ASSERT(common_sampler_reasoning_budget_force(sampler.get()));
+    GGML_ASSERT(common_sampler_sample(sampler.get(), ctx, 1) == forced);
+
+    const float * raw = llama_get_logits_ith(ctx, 1);
+    const float min_score = *std::min_element(scores, scores + k);
+    for (uint32_t i = 0; i < k; ++i) {
+        GGML_ASSERT(ids[i] >= 0 && ids[i] < test_ctx.n_vocab);
+        GGML_ASSERT(scores[i] == raw[ids[i]]);
+    }
+    GGML_ASSERT(std::count_if(raw, raw + test_ctx.n_vocab, [&](float x) { return x > min_score; }) < k);
+    common_sampler_ptr reference(common_sampler_init(params.model.get(), sp));
+    common_sampler_accept(reference.get(), 1, true);
+    GGML_ASSERT(common_sampler_sample(reference.get(), ctx, 0) == first);
+
+    llama_set_preselection(ctx, 0);
+    GGML_ASSERT(llama_get_preselection_ith(ctx, 0, &ids, &scores) == 0);
+    printf("backend verification preselection test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2087,6 +2165,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_cpu_mixed",              test_cpu_mixed,              true },
     { "test_set_sampler",            test_set_sampler,            true },
     // multiple outputs per sequence
+    { "test_verification_preselection",           test_verification_preselection,        true },
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },

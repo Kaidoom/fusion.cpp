@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "fit.h"
@@ -129,6 +130,32 @@ struct common_sampler {
         prev.clear();
 
         llama_sampler_reset(chain);
+    }
+
+    bool set_preselection(llama_context * ctx, int idx) {
+        const llama_token * ids;
+        const float * scores;
+        const uint32_t n = llama_get_preselection_ith(ctx, idx, &ids, &scores);
+        if (!n) {
+            return false;
+        }
+        cur.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!std::isfinite(scores[i])) {
+                return false;
+            }
+            cur[i] = {ids[i], scores[i], 0.0f};
+        }
+
+        // Keep the CPU sampler's tie breaking, including ties at the top-k boundary.
+        std::sort(cur.begin(), cur.end(), [](const auto & a, const auto & b) { return a.logit > b.logit; });
+        for (uint32_t i = 1; i < n; ++i) {
+            if (cur[i - 1].logit == cur[i].logit) {
+                return false;
+            }
+        }
+        cur_p = {cur.data(), cur.size(), -1, false};
+        return true;
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -427,15 +454,9 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
-
-        params.backend_sampling = false;
-    }
-
-    if (rbudget && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
-
+    if ((grmr || rbudget) && params.backend_sampling) {
+        // State changes after each accepted token, including within a speculative batch.
+        LOG_INF("%s: keeping grammar and reasoning decisions on CPU\n", __func__);
         params.backend_sampling = false;
     }
 
@@ -603,6 +624,43 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
     }
 }
 
+uint32_t common_sampler_preselect_k(const common_sampler * gsmpl, const llama_vocab * vocab) {
+    const auto & p = gsmpl->params;
+    if ((!gsmpl->rbudget && !gsmpl->grmr) || p.n_probs || p.mirostat ||
+            p.top_k <= 0 || p.top_k > 128 || !p.logit_bias.empty()) {
+        return 0;
+    }
+
+    // Only inactive filters may precede top-k. Reserve one extra score to detect boundary ties.
+    for (auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (p.top_n_sigma >= 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K: {
+                int32_t n_suppress = 0;
+                llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+                return n_suppress <= 128 ? p.top_k + n_suppress + 1 : 0;
+            }
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
+
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return nullptr;
@@ -624,7 +682,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // Check budget state for every row. Grammar-last retries use the full masked vocabulary below.
+    if ((rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING) ||
+            (grammar_first && grammar_should_apply(gsmpl)) || !gsmpl->set_preselection(ctx, idx)) {
+        gsmpl->set_logits(ctx, idx);
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

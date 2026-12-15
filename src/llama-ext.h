@@ -47,6 +47,11 @@ LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_
 // Enable the chosen source at each target layer requested by the draft.
 LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source);
 
+// Shortlist raw logits on the output device. The CPU sampler can still request full scores.
+LLAMA_API bool llama_set_preselection(llama_context * ctx, uint32_t k);
+// Call after llama_synchronize. Returns zero when the sampler should read the full row.
+LLAMA_API uint32_t llama_get_preselection_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** scores);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

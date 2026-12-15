@@ -2076,6 +2076,7 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            const bool requested_backend = task.params.sampling.backend_sampling;
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
@@ -2094,11 +2095,15 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
-            // TODO: tmp until backend sampling is fully implemented
-            if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            llama_set_sampler(ctx_tgt, slot.id, use_backend_sampling ? common_sampler_get(slot.smpl.get()) : nullptr);
+
+            // Configure once per request. Matching requests can keep the same graph reservation.
+            uint32_t k = 0;
+            if (requested_backend && !use_backend_sampling && slot.can_speculate() && task.type != SERVER_TASK_TYPE_TTS) {
+                k = common_sampler_preselect_k(slot.smpl.get(), llama_model_get_vocab(model_tgt));
+            }
+            if (llama_set_preselection(ctx_tgt, k)) {
+                SLT_INF(slot, "GPU preselection: %u candidates per row, CPU verification\n", k);
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2111,6 +2116,7 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            llama_set_preselection(ctx_tgt, 0);
             slot.smpl.reset();
         }
 
