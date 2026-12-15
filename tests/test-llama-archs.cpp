@@ -1,6 +1,7 @@
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -209,6 +210,56 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
         ret.push_back(dis(gen));
     }
     return ret;
+}
+
+// a CPU buffer type that is not host memory, e.g. experts read from a file on demand
+// the base cannot be dereferenced, so a read through tensor->data crashes; the data is only accessible with set_tensor/get_tensor
+static constexpr uintptr_t NON_HOST_BASE = 0x1000;
+
+static uint8_t * non_host_data(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset) {
+    return (uint8_t *) buffer->context + ((uintptr_t) tensor->data - NON_HOST_BASE) + offset;
+}
+
+static ggml_backend_buffer_type_t non_host_buffer_type() {
+    static ggml_backend_buffer_i buffer_iface = {
+        /* .free_buffer   = */ [](ggml_backend_buffer_t buffer) { free(buffer->context); },
+        /* .get_base      = */ [](ggml_backend_buffer_t) { return (void *) NON_HOST_BASE; },
+        /* .init_tensor   = */ nullptr,
+        /* .memset_tensor = */ [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+            memset(non_host_data(buffer, tensor, offset), value, size);
+        },
+        /* .set_tensor    = */ [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+            memcpy(non_host_data(buffer, tensor, offset), data, size);
+        },
+        /* .get_tensor    = */ [](ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+            memcpy(data, non_host_data(buffer, tensor, offset), size);
+        },
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ [](ggml_backend_buffer_t buffer, uint8_t value) { memset(buffer->context, value, buffer->size); },
+        /* .reset         = */ nullptr,
+        /* .set_tensor_n  = */ nullptr,
+        /* .get_tensor_n  = */ nullptr,
+        /* .cpy_tensor_n  = */ nullptr,
+    };
+    static ggml_backend_buffer_type buft = {
+        /* .iface = */ {
+            /* .get_name         = */ [](ggml_backend_buffer_type_t) { return "NonHost"; },
+            /* .alloc_buffer     = */ [](ggml_backend_buffer_type_t buft, size_t size) {
+                return ggml_backend_buffer_init(buft, buffer_iface, calloc(1, size), size);
+            },
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ [](ggml_backend_buffer_type_t) { return (size_t) 64; },
+            /* .get_max_size     = */ nullptr,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ nullptr,
+        },
+        /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+        /* .context = */ nullptr,
+    };
+    return &buft;
 }
 
 // MoE archs that are also tested with the experts in host memory
@@ -1020,6 +1071,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
+        if (tensor_buft_overrides && tensor_buft_overrides[0].buft == non_host_buffer_type()) {
+            // The cache must disable CPU misses before it builds the routing maps.
+            ctx_params.moe_cache_cpu_share = 0.8f;
+        }
         ctx_params.n_ubatch = 2;
     }
     if (moe_cache_borrow > 0) {
@@ -1260,6 +1315,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF2:
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
@@ -1374,7 +1430,7 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_PLM) {
         return false; // TODO tensor shapes
     }
-    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_VLLM_DECISION2) {
+    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_CLEF2 || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
@@ -1500,19 +1556,23 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         std::vector<ggml_backend_dev_t> devs;
         std::string                     label;
         llama_split_mode                split_mode;
-        bool                            host_experts; // keep the experts in host memory, see host_experts_test
+        const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
         uint32_t                        moe_cache_borrow; // n_ubatch of a MoE cache that borrows the compute buffer (see get_logits_chunked), 0 for none
         std::vector<float>              tensor_split;     // by free memory if empty
 
-        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0,
+        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
                 uint32_t moe_cache_borrow = 0)
-            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts), moe_cache_size(moe_cache_size),
+            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size),
               moe_cache_borrow(moe_cache_borrow) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
         { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    const llama_model_tensor_buft_override non_host_experts_overrides[] = {
+        { LLM_FFN_EXPS_REGEX, non_host_buffer_type() },
         { nullptr, nullptr },
     };
 
@@ -1543,7 +1603,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
         if (!devices_meta.empty()) {
-            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, true);
+            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 
@@ -1552,25 +1612,28 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (!devices_meta.empty()) {
             const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // room for all the experts that are used, so after the first tokens every lookup is a hit
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, true, 4096*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4096*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // the cache reads the experts with ggml_backend_tensor_get
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, non_host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
 
                 const char * borrow = getenv("LLAMA_MOE_BORROW");
                 if (borrow && atoi(borrow) == 1) {
-                    dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, borrow", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024, 64);
+                    dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, borrow", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024, 64);
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
                 // each GPU caches the layers assigned to it
                 if (devices_meta.size() > 1) {
-                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024*devices_meta.size());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     // each GPU gets 2 MoE layers of the borrow fixture and 2 slots, and borrows its own compute buffer
                     if (borrow && atoi(borrow) == 1) {
                         // only the first GPU copies the experts of the large ubatches, so the second has room only with larger ubatches
-                        dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0], devices_meta[1]}, "MoE cache, borrow, layer split", LLAMA_SPLIT_MODE_LAYER, true, 2048*1024, 256);
+                        dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0], devices_meta[1]}, "MoE cache, borrow, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2048*1024, 256);
                         dev_configs.back().tensor_split = {1.0f, 1.0f};
                         max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                     }
@@ -1634,10 +1697,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             gguf_context_ptr gguf_ctx_borrow;
             std::vector<float> logits_cpu_borrow;
             for (device_config & dc : dev_configs) {
-                if (dc.host_experts && (!moe || !host_experts_test(arch))) {
+                if (dc.experts && (!moe || !host_experts_test(arch))) {
                     continue;
                 }
-                const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
+                const llama_model_tensor_buft_override * overrides = dc.experts;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
