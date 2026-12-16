@@ -4,6 +4,79 @@
 #include "mmf.cuh"
 #include "mmid.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int router_nwarps = 7;
+
+// Transpose the MMA operands to give each block eight router rows instead of 32.
+// Keep MMF's seven warps, 64-element chunks and reduction order for identical expert scores.
+static __global__ void mul_mat_f_router(const nv_bfloat162 * __restrict__ w, const float2 * __restrict__ x, float * __restrict__ dst) {
+#ifdef AMPERE_MMA_AVAILABLE
+    constexpr int stride = 2560 / 2;
+    constexpr int pitch  = 32 + 4;
+
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row0 = blockIdx.x * 8;
+
+    __shared__ __align__(16) char storage[router_nwarps][16 * pitch * sizeof(nv_bfloat162)];
+    nv_bfloat162 * xs = (nv_bfloat162 *) storage[warp];
+    nv_bfloat162 * ws = xs + 8 * pitch;
+    tile<16, 8, float> acc;
+
+    // Only the first three rows of the left operand contribute to the output.
+#pragma unroll
+    for (int t = 3; t < 8; ++t) {
+        xs[t*pitch + lane] = ggml_cuda_cast<nv_bfloat162>(make_float2(0.0f, 0.0f));
+    }
+#pragma unroll 1
+    for (int col = warp*32; col < stride; col += router_nwarps*32) {
+        ggml_cuda_syncwarp();
+#pragma unroll
+        for (int i = 0; i < 8; i += 4) {
+            const int r      = i + lane/8;
+            const int offset = (lane % 8)*4;
+            ggml_cuda_memcpy_1<16>(ws + r*pitch + offset, w + (row0 + r)*stride + col + offset);
+        }
+#pragma unroll
+        for (int t = 0; t < 3; ++t) {
+            xs[t*pitch + lane] = ggml_cuda_cast<nv_bfloat162>(x[t*stride + col + lane]);
+        }
+        ggml_cuda_syncwarp();
+#pragma unroll
+        for (int k = 0; k < 32; k += 8) {
+            tile< 8, 8, nv_bfloat162> input;
+            tile<16, 8, nv_bfloat162> a;
+            tile< 8, 8, nv_bfloat162> b;
+            load_ldmatrix(input, xs + k, pitch);
+            load_ldmatrix(b, ws + k, pitch);
+            // Duplicate the eight input rows to fill the 16-row MMA operand.
+            a.x[0] = a.x[1] = input.x[0];
+            a.x[2] = a.x[3] = input.x[1];
+            mma(acc, a, b);
+        }
+    }
+
+    __shared__ float sums[router_nwarps][3*8];
+    if (lane < 3*8/2) {
+        sums[warp][2*lane + 0] = acc.x[0];
+        sums[warp][2*lane + 1] = acc.x[1];
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 3*8) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < router_nwarps; ++i) {
+            sum += sums[i][lane];
+        }
+        dst[(lane/8)*512 + row0 + lane%8] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(w, x, dst);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
 static __forceinline__ int mmf_get_rows_per_block(const int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMF_ROWS_PER_BLOCK_CDNA;
@@ -125,6 +198,17 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         case GGML_TYPE_BF16: {
             const nv_bfloat162 * src0_d = (const nv_bfloat162 *) src0->data;
             constexpr int vals_per_T = 2;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (cc == GGML_CUDA_CC_ADA_LOVELACE && !ids && ne00 == 2560 && ne01 == 512 && ne11 == 3 &&
+                    ggml_is_matrix(src0) && ggml_is_matrix(src1) && ggml_is_matrix(dst) &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_cuda_is_aligned(src0, 16) && ggml_cuda_is_aligned(src1, sizeof(float2)) &&
+                    !ggml_get_src_scale(dst, 0) && !ggml_get_src_scale(dst, 1) &&
+                    ggml_backend_buffer_get_type(src0->buffer) == ggml_backend_cuda_buffer_type(ctx.device)) {
+                mul_mat_f_router<<<512/8, dim3(32, router_nwarps), 0, ctx.stream()>>>(src0_d, (const float2 *) src1_d, dst_d);
+                return;
+            }
+#endif
             mul_mat_f_switch_rows_per_block<nv_bfloat162>(
                 rows_per_block, src0_d, src1_d, ids_d, dst_d, ne00/vals_per_T, ne01, ncols_dst, s01/vals_per_T, stride_col_y/vals_per_T, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02/vals_per_T, stride_channel_y, stride_channel_dst,
