@@ -1127,7 +1127,8 @@ static std::vector<float> get_logits_chunked(
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens = tokens.size();
     const uint32_t n_ubatch = llama_n_ubatch(lctx);
-    const uint32_t n_small  = llama_get_moe_cache_borrow_info(lctx, llama_model_get_device(model, 0)).n_tokens;
+    const auto     borrow   = llama_get_moe_cache_borrow_info(lctx, llama_model_get_device(model, 0));
+    const uint32_t n_small  = borrow.n_tokens;
     const uint32_t chunks[] = {70, 1, 1, 1, 1, 1, 1, 1, 1, 8, 32, 8};
     GGML_ASSERT(n_tokens <= llama_n_ctx(lctx));
 
@@ -1148,6 +1149,26 @@ static std::vector<float> get_logits_chunked(
         for (uint32_t i = 0; i < n; i++) {
             const float * logits_ith = llama_get_logits_ith(lctx, i);
             ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+        }
+        // Run a draft between small batches. Its workspace must leave the target's expert banks intact.
+        if (borrow.n_layers > 0 && c == 1) {
+            auto params = llama_context_default_params();
+            params.ctx_other = lctx;
+            params.n_ctx     = llama_n_ctx(lctx);
+            params.n_ubatch  = n_small;
+            llama_context_ptr draft(llama_init_from_model(model, params));
+            if (!draft) {
+                throw std::runtime_error("failed to create draft context");
+            }
+            const auto mem = llama_get_memory_breakdown(draft.get());
+            if (std::none_of(mem.begin(), mem.end(), [](const auto & entry) { return entry.second.compute > 0; })) {
+                throw std::runtime_error("draft shares borrowed MoE storage");
+            }
+            common_batch draft_batch(draft.get());
+            draft_batch.add(tokens[0], 0, 0, true);
+            if (llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, draft_batch.get())) {
+                throw std::runtime_error("failed to decode draft token");
+            }
         }
         // a small ubatch after another small one keeps the borrowed banks
         for (uint32_t i = 0; i < n; i += n_ubatch) {

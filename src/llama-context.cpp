@@ -241,6 +241,9 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+    // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
+    ctx_parent = params.ctx_other;
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -680,6 +683,11 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // registered last, so that a constructor that throws leaves no dangling child in the parent
+    if (sched_child) {
+        ctx_parent->ctx_children.push_back(this);
+    }
 }
 
 llama_context::~llama_context() {
@@ -688,6 +696,14 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // the children allocate their graphs in the compute buffers of this context, they must be freed first
+    GGML_ASSERT(ctx_children.empty());
+
+    if (sched_child) {
+        auto & children = ctx_parent->ctx_children;
+        children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -699,6 +715,10 @@ llama_context::~llama_context() {
             const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
+                    __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
+            } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
+                // shared compute buffers also fit the graphs of the parent or child contexts
+                LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             } else {
                 LLAMA_LOG_WARN("%s: %10s compute buffer size of %8.4f MiB, does not match expectation of %8.4f MiB\n",
@@ -830,11 +850,32 @@ bool llama_context::sched_new(const sched_params & params) {
         return false;
     }
 
-    sched.reset(ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    // a draft context becomes a child of its parent when its first scheduler is created
+    llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
+
+    // the children allocate their graphs in the compute buffers of this scheduler, and a child in the ones of its parent:
+    // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
+    GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
+
+    ggml_backend_sched_t sched_next = parent != nullptr
+        ? ggml_backend_sched_new_child(parent->sched.get(),
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
+        : ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
+
+    sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    if (parent != nullptr) {
+        sched_child = true;
+
+        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+
+        // the first reservation can grow the shared compute buffers
+        sched_sync_family();
+    }
 
     sched_params_cur = params;
 
@@ -951,13 +992,83 @@ void llama_context::ensure_kv_capacity(uint32_t incoming) {
     }
     elastic_cells = next_params.n_ctx_seq == cparams.n_ctx_seq ? 0 : next_params.n_ctx_seq;
     // Drop the compact scheduler so the workspace banks are measured again.
+    GGML_ASSERT(!sched_child && ctx_children.empty());
     sched.reset();
     sched_reserve();
     LLAMA_LOG_INFO("%s: elastic KV grew to %u cells, prefix %u, %.2f ms\n", __func__,
             next_params.n_ctx_seq, used, (ggml_time_us() - start)/1000.0);
 }
 
+// a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, a draft model) never computes at the same
+// time as it, so it can allocate its graphs in the compute buffers of the parent
+llama_context * llama_context::sched_shared_parent() const {
+    llama_context * parent = ctx_parent;
+    if (parent == nullptr) {
+        return nullptr;
+    }
+
+    {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return nullptr;
+        }
+    }
+
+    // Borrowed expert banks survive between graphs. Elastic KV growth replaces the scheduler.
+    const auto needs_private_workspace = [](const llama_context & ctx) {
+        if (ctx.elastic_cells || (ctx.moe_cache && ctx.moe_cache->borrow_n_tokens() > 0)) {
+            return true;
+        }
+
+        // The first fit pass measures the target before it has an MoE cache.
+        if (ctx.model.no_alloc() && ctx.model.hparams.n_expert > 0) {
+            const char * borrow  = getenv("LLAMA_MOE_BORROW");
+            const char * elastic = getenv("LLAMA_MOE_ELASTIC");
+            return (borrow && atoi(borrow) == 1) || (elastic && atoi(elastic) == 1);
+        }
+        return false;
+    };
+    if (needs_private_workspace(*parent) || needs_private_workspace(*this)) {
+        LLAMA_LOG_INFO("%s: keeping separate compute buffers for MoE borrowing or elastic KV growth\n", __func__);
+        return nullptr;
+    }
+    if (parent->sched_child || model.no_alloc() != parent->model.no_alloc() || cparams.training || parent->cparams.training) {
+        return nullptr;
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    bool ok = parent->sched != nullptr && !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
+            parent->backend_ptrs.size() == backend_ptrs.size();
+
+    for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
+        ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
+            backend_buft[i] == parent->backend_buft[i];
+    }
+
+    if (!ok) {
+        LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
+        return nullptr;
+    }
+
+    return parent;
+}
+
+void llama_context::sched_sync_family() {
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        ggml_backend_sched_synchronize(root->sched.get());
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            ggml_backend_sched_synchronize(child->sched.get());
+        }
+    }
+}
+
 void llama_context::sched_reserve() {
+    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
+    sched_sync_family();
+
     if (!sched_need_reserve) {
         return;
     }
@@ -2112,7 +2223,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -4541,11 +4653,21 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    // Count each shared pool once, including when fitting a target and draft without allocations.
+    if (sched_child) {
+        return ret;
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
-            ret[buft].compute += backend_buf_exp_size[i];
+            size_t bytes = backend_buf_exp_size[i];
+            for (const llama_context * child : ctx_children) {
+                // A capped backend may need several chunks. Their individual peaks need not coincide.
+                const size_t draft = child->backend_buf_exp_size[i];
+                bytes = ggml_backend_buft_get_max_size(buft) == SIZE_MAX ? std::max(bytes, draft) : bytes + draft;
+            }
+            ret[buft].compute += bytes;
         }
     } else {
         for (const auto & backend_ptr : backends) {

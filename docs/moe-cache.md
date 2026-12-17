@@ -42,7 +42,9 @@ Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with t
 
 ### Fitting a DFlash2 draft
 
-With `--spec-type draft-dflash2`, the MoE fitter measures the target and draft together. The draft can use the target's embeddings and output matrix. The target also retains the selected layer inputs for the draft. Both compute graphs and the layer input buffer count toward the memory budget. A smaller draft can leave more slots for experts.
+With `--spec-type draft-dflash2`, the MoE fitter measures the target and draft together. The draft can use the target's embeddings and output matrix. The target also retains the selected layer inputs for the draft. Compatible target and draft contexts take turns using the same compute buffers. The fitter counts the larger workspace on each backend with unrestricted buffer size. It keeps a conservative sum for backends that can split allocations into multiple chunks. Layer inputs, KV caches and weights still have their own memory requirements.
+
+Fusion keeps separate workspaces when the MoE cache can borrow prefill space or when elastic KV growth can replace the scheduler. A draft must never overwrite experts retained for the next target step. Pipeline parallelism and mismatched devices or buffer types also prevent sharing. Set `LLAMA_SHARE_COMPUTE_BUFFERS=0` to compare with independent workspaces. Check the startup log for `sharing the compute buffers of the parent context`. A fixed `--moe-cache-mib` leaves the savings free. Automatic fitting can spend them on additional experts.
 
 Check the startup log for the selected `--moe-cache-mib`, the device cache size and the active speculative implementation. The draft can still run if fitting fails, so draft acceptance alone does not confirm that the cache is active.
 
