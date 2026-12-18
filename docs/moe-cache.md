@@ -24,13 +24,22 @@ Each group of layers with the same expert layout can deviate from its cumulative
 
 With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
 
-### Balancing Qwen4-35B-A3B IQ4_XS cache misses
+### Balancing Qwen4-35B-A3B cache misses
 
-The Qwen4 path is opt-in. It targets the 40-layer Qwen4Exp layout with 256 experts, eight selected per token, width 2048 and a single pool of IQ4_XS gate/up and Q4_K down weights. It keeps the proportional cache allocation. The FlashNext layer budgets do not apply.
+The Qwen4 path is opt-in. It targets the 40-layer Qwen4Exp layout with 256 experts, eight selected per token, width 2048 and expert width 512. Fusion checks the actual weights in each cache pool. Gate and up must have the same type. If any pool has an unsupported layout, the whole cache keeps the fixed CPU share.
+
+| Gate and up | Down |
+| --- | --- |
+| IQ4_XS | Q4_K |
+| IQ3_S | IQ3_S or IQ3_XXS |
+| IQ2_XXS | IQ3_S or IQ2_S |
+| IQ3_XXS, IQ2_S, IQ2_XS or IQ1_M | IQ3_S |
+
+This covers the mixed pools in GSQ-RCO IQ3_S. Each pool tracks its own CPU quota. The proportional cache allocation stays in place. FlashNext layer budgets do not apply.
 
 For a single CUDA device, set `LLAMA_MOE_REUSE=1` and `LLAMA_MOE_BALANCE=1` with a CPU miss share strictly between zero and one. Try `--moe-cache-cpu-share 0.75` and compare against `--moe-cache-cpu-share 0` at the same cache size. The share applies to misses once the cache fills. A high hit rate leaves less work to move to the CPU.
 
-On a single Ada GPU with CUDA 12 or later, four-token batches (for example, three DFlash2 proposals and one target token) can process hits while a second stream uploads missing experts from pinned memory. Other batch sizes keep the ordinary upload path. Set `GGML_CUDA_MOE_OVERLAP=0` to disable this overlap. Use `LLAMA_MOE_STATS=1` to check for `overlapping CUDA expert uploads with cached routes` in the log.
+On a single Ada GPU with CUDA 12 or later, four-token batches (for example, three DFlash2 proposals and one target token) can process hits while a second stream uploads missing experts from pinned memory. Other batch sizes keep the ordinary upload path. With balancing enabled, overlap defaults to on for a single IQ4_XS pool and off for the other Qwen4 layouts. Set `GGML_CUDA_MOE_OVERLAP=1` to try overlap or `0` to disable it. With a high cache hit rate, the extra GPU pass can take longer than the uploads it hides. Use `LLAMA_MOE_STATS=1` to check for `overlapping CUDA expert uploads with cached routes` in the log.
 
 To reproduce the hybrid test, also set `LLAMA_MOE_SHARED=1` to schedule the shared expert alongside CPU work and `GGML_CUDA_MOE_SPARSE_UPLOAD=1` to copy only active CPU results when possible. Keep the draft depth, cache size and sampling settings fixed when comparing the two paths.
 

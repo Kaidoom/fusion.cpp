@@ -1,11 +1,44 @@
 #pragma once
 
+#include "ggml.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
 #include <vector>
+
+// The two CUDA passes must both support skipped routes for gate, up and down.
+inline bool llama_moe_qwen4_layout(const std::vector<ggml_tensor *> & experts) {
+    if (experts.size() != 3) {
+        return false;
+    }
+    const auto * gate = experts[0];
+    const auto * up   = experts[1];
+    const auto * down = experts[2];
+    if (gate->type != up->type || !ggml_are_same_shape(gate, up) ||
+            gate->ne[0] != 2048 || gate->ne[1] != 512  || gate->ne[2] != 256 || gate->ne[3] != 1 ||
+            down->ne[0] != 512  || down->ne[1] != 2048 || down->ne[2] != 256 || down->ne[3] != 1) {
+        return false;
+    }
+
+    switch (gate->type) {
+        case GGML_TYPE_IQ4_XS:
+            return down->type == GGML_TYPE_Q4_K;
+        case GGML_TYPE_IQ3_S:
+            return down->type == GGML_TYPE_IQ3_S || down->type == GGML_TYPE_IQ3_XXS;
+        case GGML_TYPE_IQ2_XXS:
+            return down->type == GGML_TYPE_IQ3_S || down->type == GGML_TYPE_IQ2_S;
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ1_M:
+            return down->type == GGML_TYPE_IQ3_S;
+        default:
+            return false;
+    }
+}
 
 // plan() has already installed the new slots. Hide them from the first pass and skip CPU routes in both.
 template<class Fill>

@@ -1260,22 +1260,27 @@ struct llama_moe_cache::impl {
         const char * adaptive = getenv("LLAMA_MOE_BALANCE");
         const char * reuse = getenv("LLAMA_MOE_REUSE");
         const bool flash = model.hparams.n_expert == 512 && n_expert_used == 10 && model.hparams.n_embd == 2560;
-        const bool qwen4_iq4 = model.hparams.n_expert == 256 && n_expert_used == 8 && model.hparams.n_embd == 2048 &&
-                n_layer_main == 40 && groups.size() == 1 && groups[0].ref.size() == 3 &&
-                groups[0].ref[0]->ne[1] == 512 && groups[0].ref[0]->type == GGML_TYPE_IQ4_XS &&
-                groups[0].ref[1]->type == GGML_TYPE_IQ4_XS && groups[0].ref[2]->type == GGML_TYPE_Q4_K;
+        // The skip policy is cache-wide. Check each distinct pool before dropping its reserved zero slots.
+        const bool qwen4 = model.hparams.n_expert == 256 && n_expert_used == 8 && model.hparams.n_embd == 2048 &&
+                n_layer_main == 40 && std::all_of(groups.begin(), groups.end(), [](const group & g) {
+                    return llama_moe_qwen4_layout(g.ref);
+                });
         // Keep the fixed-share policy for Qwen4 unless the caller explicitly enables balancing.
         const bool enabled = adaptive ? atoi(adaptive) == 1 : flash;
         balance = cpu_share > 0.0f && cpu_share < 1.0f && model.arch == LLM_ARCH_QWEN4EXP &&
-                  (flash || qwen4_iq4) && enabled && devices.size() == 1 &&
+                  (flash || qwen4) && enabled && devices.size() == 1 &&
                   reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
                   strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend))), "CUDA") == 0;
 
         const bool calibrated_share = cpu_share == 0.75f || cpu_share == 0.8f;
-        if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_iq4)) {
+        // The extra pass can cost more than the uploads it hides on smaller IQ experts.
+        const char * overlap = getenv("GGML_CUDA_MOE_OVERLAP");
+        const bool qwen4_overlap = qwen4 && (overlap ? atoi(overlap) == 1 :
+                groups.size() == 1 && groups.front().ref.front()->type == GGML_TYPE_IQ4_XS);
+        if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_overlap)) {
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             upload_moe = (upload_moe_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_async");
-            overlap_tokens = qwen4_iq4 ? 4 : 3;
+            overlap_tokens = qwen4 ? 4 : 3;
         }
 
         // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
@@ -1513,7 +1518,7 @@ struct llama_moe_cache::impl {
                             (l.experts[0]->type == GGML_TYPE_IQ2_S || l.experts[0]->type == GGML_TYPE_IQ3_XXS ||
                              l.experts[0]->type == GGML_TYPE_IQ3_S || l.experts[0]->type == GGML_TYPE_IQ4_XS) &&
                             (l.experts[2]->type == GGML_TYPE_IQ4_NL || l.experts[2]->type == GGML_TYPE_Q2_0);
-                    if (upload_moe && g.host && g.n_scalar == 0 && (flash_layout || qwen4_iq4) &&
+                    if (upload_moe && g.host && g.n_scalar == 0 && (flash_layout || qwen4) &&
                             std::all_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) {
                                 return rows[0] == 0 && rows[1] == 0;
                             })) {

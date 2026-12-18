@@ -3,6 +3,47 @@
 #include <cstdio>
 #include <random>
 
+static bool test_qwen4_layouts() {
+    ggml_tensor gate = {};
+    gate.ne[0] = 2048;
+    gate.ne[1] = 512;
+    gate.ne[2] = 256;
+    gate.ne[3] = 1;
+    ggml_tensor up = gate;
+    ggml_tensor down = gate;
+    std::swap(down.ne[0], down.ne[1]);
+    const std::vector<ggml_tensor *> pool = { &gate, &up, &down };
+
+    for (const auto type : { GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S,
+                             GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_M }) {
+        gate.type = up.type = type;
+        down.type = GGML_TYPE_IQ3_S;
+        if (!llama_moe_qwen4_layout(pool)) {
+            return false;
+        }
+        down.type = GGML_TYPE_IQ3_XXS;
+        if (llama_moe_qwen4_layout(pool) != (type == GGML_TYPE_IQ3_S)) {
+            return false;
+        }
+        down.type = GGML_TYPE_IQ2_S;
+        if (llama_moe_qwen4_layout(pool) != (type == GGML_TYPE_IQ2_XXS)) {
+            return false;
+        }
+    }
+    gate.type = up.type = GGML_TYPE_IQ4_XS;
+    down.type = GGML_TYPE_Q4_K;
+    if (!llama_moe_qwen4_layout(pool) || llama_moe_qwen4_layout({ &gate, &down })) {
+        return false;
+    }
+    up.type = GGML_TYPE_IQ3_S;
+    if (llama_moe_qwen4_layout(pool)) {
+        return false;
+    }
+    up.type = gate.type;
+    down.ne[0] = 640;
+    return !llama_moe_qwen4_layout(pool);
+}
+
 static bool test_split_slots() {
     struct route { int32_t expert, slot; };
     const int32_t slots[] = { 6, 0, 4, 2, 1 };
@@ -49,7 +90,7 @@ static bool test_cost() {
 
 static bool test_quota(int used, int experts, std::size_t bytes) {
     std::mt19937 rng(324987);
-    for (int pct : { 1, 20, 50, 80, 99 }) {
+    for (int pct : { 1, 20, 50, 80, 95, 99 }) {
         llama_moe_balance policy;
         int total = 0;
         int host = 0;
@@ -138,8 +179,9 @@ static bool test_layer_budget() {
 }
 
 int main() {
-    if (!test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_quota(8, 256, 1664*1024) || !test_layer_budget()) {
+    if (!test_qwen4_layouts() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
+            !test_quota(8, 256, 1664*1024) || !test_quota(8, 256, 1320*1024) ||
+            !test_quota(8, 256, 856*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
     }
