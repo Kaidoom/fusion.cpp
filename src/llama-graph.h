@@ -933,9 +933,15 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool is_reserve = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
+        if (is_reserve != other.is_reserve) {
+            return false;
+        }
+
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&

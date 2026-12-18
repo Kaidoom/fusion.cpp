@@ -365,7 +365,12 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // DFlash2 injects target features without logits. Only its draft blocks need output rows.
+    const bool dflash2_draft = ctx_parent && params.n_outputs_max >= cparams.n_seq_max &&
+            params.n_outputs_max < cparams.n_batch && model.arch == LLM_ARCH_DFLASH &&
+            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2;
+    const bool full_outputs = params.n_outputs_max == 0 || (llama_model_has_encoder(&model) && !dflash2_draft);
+    cparams.n_outputs_max = full_outputs ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -3502,7 +3507,8 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.is_reserve = true;
 
     res->reset();
 

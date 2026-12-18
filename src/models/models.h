@@ -1689,7 +1689,7 @@ struct llama_model_dflash : public llama_model_base {
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
         ggml_tensor * build_inp_tokens();
-        ggml_tensor * build_layers(ggml_tensor * inp_tokens);
+        ggml_tensor * build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids = nullptr);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
@@ -1700,6 +1700,12 @@ struct llama_model_dflash : public llama_model_base {
 
     struct graph_dflash2 : public graph_base {
         graph_dflash2(const llm_graph_params & params);
+
+        static bool can_trim_reserve(const llm_graph_params & params, uint32_t block_size) {
+            const auto & batch = params.ubatch;
+            return params.is_reserve && params.n_outputs > 0 && params.n_outputs < batch.n_tokens &&
+                    batch.n_tokens > (uint64_t) block_size * batch.n_seqs_unq;
+        }
     };
 
     struct graph_dspark : public graph_base {

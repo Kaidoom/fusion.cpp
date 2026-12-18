@@ -264,6 +264,7 @@ set_tests_properties(test-generate-models PROPERTIES
 )
 
 llama_build_and_test(test-dflash-metadata.cpp LABEL "behavior")
+target_include_directories(test-dflash-metadata PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
