@@ -2666,10 +2666,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else {
             // separate gate and up path
             up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
-            // The first pass visits the up-weight view between gate and up. Keep the same rounding on the second pass.
-            if (cache.cpu_ids && mm_ids && mm_ids == cache.slots_miss && up->op == GGML_OP_MUL_MAT_ID && up->src[0]->op == GGML_OP_VIEW) {
-                up = ggml_reshape_3d(ctx0, up, up->ne[0], up->ne[1], up->ne[2]);
-            }
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
