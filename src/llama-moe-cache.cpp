@@ -1090,6 +1090,7 @@ struct llama_moe_cache::impl {
     // Optional CUDA hook. The first pass can run while the copy stream fills the missing slots.
     using upload_moe_fn = bool (*)(ggml_backend_t, const ggml_cgraph *, ggml_tensor *, const ggml_tensor *, size_t, size_t, size_t);
     upload_moe_fn upload_moe = nullptr;
+    int32_t overlap_tokens = 0;
     bool reported_overlap = false;
 
     bool balance = false;
@@ -1256,19 +1257,25 @@ struct llama_moe_cache::impl {
         const char * stats_env = getenv("LLAMA_MOE_STATS");
         report = cpu_share > 0 && stats_env && atoi(stats_env) == 1;
 
-        // Use the CUDA MUL_MAT_ID skip path on the single-device FlashNext profile.
         const char * adaptive = getenv("LLAMA_MOE_BALANCE");
         const char * reuse = getenv("LLAMA_MOE_REUSE");
+        const bool flash = model.hparams.n_expert == 512 && n_expert_used == 10 && model.hparams.n_embd == 2560;
+        const bool qwen4_iq4 = model.hparams.n_expert == 256 && n_expert_used == 8 && model.hparams.n_embd == 2048 &&
+                n_layer_main == 40 && groups.size() == 1 && groups[0].ref.size() == 3 &&
+                groups[0].ref[0]->ne[1] == 512 && groups[0].ref[0]->type == GGML_TYPE_IQ4_XS &&
+                groups[0].ref[1]->type == GGML_TYPE_IQ4_XS && groups[0].ref[2]->type == GGML_TYPE_Q4_K;
+        // Keep the fixed-share policy for Qwen4 unless the caller explicitly enables balancing.
+        const bool enabled = adaptive ? atoi(adaptive) == 1 : flash;
         balance = cpu_share > 0.0f && cpu_share < 1.0f && model.arch == LLM_ARCH_QWEN4EXP &&
-                  model.hparams.n_expert == 512 && n_expert_used == 10 && model.hparams.n_embd == 2560 &&
-                  devices.size() == 1 && reuse && atoi(reuse) == 1 &&
-                  (!adaptive || atoi(adaptive) == 1) && !getenv("LLAMA_MOE_CACHE_TRACE") &&
+                  (flash || qwen4_iq4) && enabled && devices.size() == 1 &&
+                  reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
                   strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend))), "CUDA") == 0;
 
         const bool calibrated_share = cpu_share == 0.75f || cpu_share == 0.8f;
-        if (balance && n_layer_main == 48 && calibrated_share) {
+        if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_iq4)) {
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             upload_moe = (upload_moe_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_async");
+            overlap_tokens = qwen4_iq4 ? 4 : 3;
         }
 
         // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
@@ -1501,11 +1508,12 @@ struct llama_moe_cache::impl {
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
                 if (cpu_share > 0.0f) {
-                    if (upload_moe && g.host && l.experts.size() == 3 && g.n_scalar == 0 &&
+                    const bool flash_layout = flash && l.experts.size() == 3 &&
                             l.experts[0]->ne[1] == 640 && l.experts[0]->type == l.experts[1]->type &&
                             (l.experts[0]->type == GGML_TYPE_IQ2_S || l.experts[0]->type == GGML_TYPE_IQ3_XXS ||
                              l.experts[0]->type == GGML_TYPE_IQ3_S || l.experts[0]->type == GGML_TYPE_IQ4_XS) &&
-                            (l.experts[2]->type == GGML_TYPE_IQ4_NL || l.experts[2]->type == GGML_TYPE_Q2_0) &&
+                            (l.experts[2]->type == GGML_TYPE_IQ4_NL || l.experts[2]->type == GGML_TYPE_Q2_0);
+                    if (upload_moe && g.host && g.n_scalar == 0 && (flash_layout || qwen4_iq4) &&
                             std::all_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) {
                                 return rows[0] == 0 && rows[1] == 0;
                             })) {
@@ -2705,7 +2713,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const auto & l = pimpl->layers[il];
     const bool dual = cpu_map && l.dual_map && !pimpl->reader && !layer.biases && g.loras->empty() &&
             g.cparams.cb_eval == nullptr && g.sched &&
-            selected_experts->ne[0] == 10 && selected_experts->ne[1] == 3 &&
+            selected_experts->ne[0] == pimpl->n_expert_used && selected_experts->ne[1] == pimpl->overlap_tokens &&
             ggml_backend_sched_get_n_copies(g.sched) == 1;
     if (dual) {
         slot_map = l.dual_map;

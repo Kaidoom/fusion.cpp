@@ -24,6 +24,16 @@ Each group of layers with the same expert layout can deviate from its cumulative
 
 With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
 
+### Balancing Qwen4-35B-A3B IQ4_XS cache misses
+
+The Qwen4 path is opt-in. It targets the 40-layer Qwen4Exp layout with 256 experts, eight selected per token, width 2048 and a single pool of IQ4_XS gate/up and Q4_K down weights. It keeps the proportional cache allocation. The FlashNext layer budgets do not apply.
+
+For a single CUDA device, set `LLAMA_MOE_REUSE=1` and `LLAMA_MOE_BALANCE=1` with a CPU miss share strictly between zero and one. Try `--moe-cache-cpu-share 0.75` and compare against `--moe-cache-cpu-share 0` at the same cache size. The share applies to misses once the cache fills. A high hit rate leaves less work to move to the CPU.
+
+On a single Ada GPU with CUDA 12 or later, four-token batches (for example, three DFlash2 proposals and one target token) can process hits while a second stream uploads missing experts from pinned memory. Other batch sizes keep the ordinary upload path. Set `GGML_CUDA_MOE_OVERLAP=0` to disable this overlap. Use `LLAMA_MOE_STATS=1` to check for `overlapping CUDA expert uploads with cached routes` in the log.
+
+To reproduce the hybrid test, also set `LLAMA_MOE_SHARED=1` to schedule the shared expert alongside CPU work and `GGML_CUDA_MOE_SPARSE_UPLOAD=1` to copy only active CPU results when possible. Keep the draft depth, cache size and sampling settings fixed when comparing the two paths.
+
 ### FlashNext IQ3_S layer budgets
 
 With dynamic scheduling, an 80% CPU miss share and borrowed prefill space, the 48-layer FlashNext IQ3_S layout can use a different split of persistent VRAM. Set `LLAMA_MOE_LAYER_BUDGET=0` to use the proportional split with all other scheduling settings unchanged. The server logs `applied FlashNext IQ3_S layer budgets` when the adjustment takes effect.
@@ -36,7 +46,7 @@ The allocator first fits the proportional cache, including its credit for borrow
 
 Each CPU expert batch contains one row per selected route, including zero rows for work assigned to the GPU. For FlashNext on NVIDIA Ada (SM 89), the CUDA backend reads the active rows directly from mapped, pinned host memory and writes zeros for the skipped rows on the device. The merged tensor keeps its original row order and F32 precision. This changes only the return of CPU results. The expert weights, cache replacement policy and CPU share stay the same.
 
-The fast path handles 2,560 values per row, ten routes per token and one to three tokens. A single token uses it for up to five active rows. Two or three tokens use it for up to two thirds of the rows. Denser batches, pageable buffers, evaluation callbacks and unsupported layouts use the regular transfer. The route IDs must still be live when the scheduler starts the copy.
+FlashNext uses the fast path by default for 2,560 values per row, ten routes per token and one to three tokens. For Qwen4, explicitly set `GGML_CUDA_MOE_SPARSE_UPLOAD=1` to enable it for 2,048 values per row, eight routes per token and one to four tokens. The single-token limit is five active rows on FlashNext and two on Qwen4. Larger batches use the fast path for up to two thirds of the rows. Denser batches, pageable buffers, evaluation callbacks and unsupported layouts use the regular transfer. The route IDs must still be live when the scheduler starts the copy.
 
 Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
 

@@ -756,11 +756,10 @@ static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst
 }
 
 // Reuse one split copy across dense, sparse and empty batches. A skipped row must not retain the previous value.
+template<int width, int used, int tokens>
 static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
-    constexpr int width = 2560;
-    constexpr int used = 10;
-    constexpr int tokens = 3;
     constexpr int rows = used*tokens;
+    static_assert(rows <= 32);
     constexpr int k = 32;
     constexpr size_t graph_size = 64;
 
@@ -799,7 +798,7 @@ static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cp
     std::vector<float> result(rows*width);
     int32_t route[rows];
     int pass = 0;
-    for (uint32_t mask : { 0x3fffffffu, 0x15555555u, 0x2aaaaaaau, 0x20000001u, 0u, 0x01020408u }) {
+    for (uint32_t mask : { 0xffffffffu, 0x55555555u, 0xaaaaaaaau, (1u << (rows - 1)) | 1u, 0u, 0x01020408u }) {
         ++pass;
         for (int i = 0; i < rows; ++i) {
             route[i] = (mask & (1u << i)) ? (i + pass)%2 : -1;
@@ -1560,8 +1559,11 @@ int main(int argc, char ** argv) {
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
 
-            case_begin("test_expert_result_copy %-8s", name_backend);
-            case_end(test_expert_result_copy(backend, cpu, use_device_host_buft));
+            case_begin("test_expert_result_copy %-8s rows=30", name_backend);
+            case_end(test_expert_result_copy<2560, 10, 3>(backend, cpu, use_device_host_buft));
+
+            case_begin("test_expert_result_copy %-8s rows=32", name_backend);
+            case_end(test_expert_result_copy<2048, 8, 4>(backend, cpu, use_device_host_buft));
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

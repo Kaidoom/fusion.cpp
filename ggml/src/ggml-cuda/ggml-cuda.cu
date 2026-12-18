@@ -2394,9 +2394,12 @@ static __global__ void upload_mmid_rows(const uint4 * __restrict__ src, uint4 * 
 
 static bool ggml_backend_cuda_set_mmid_rows_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
-    // FlashNext decode and verification on Ada. One bit per expert row, in token order.
+    // One bit per expert row, in token order. Qwen4 verification can fill all 32 bits.
+    static const bool enable_qwen4 = ggml_cuda_env_int("GGML_CUDA_MOE_SPARSE_UPLOAD", 0) == 1;
+    const bool flash = src->ne[0] == 2560 && src->ne[1] == 10 && src->ne[2] <= 3;
+    const bool qwen4 = enable_qwen4 && src->ne[0] == 2048 && src->ne[1] == 8 && src->ne[2] <= 4;
     if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_ADA_LOVELACE ||
-            src->type != GGML_TYPE_F32 || src->ne[0] != 2560 || src->ne[1] != 10 || src->ne[2] < 1 || src->ne[2] > 3 || src->ne[3] != 1 ||
+            src->type != GGML_TYPE_F32 || !(flash || qwen4) || src->ne[2] < 1 || src->ne[3] != 1 ||
             src->src[3] || src->src[4] || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
             !ggml_cuda_is_aligned(src, alignof(uint4)) || !ggml_cuda_is_aligned(dst, alignof(uint4)) ||
             !src->buffer || ggml_backend_buffer_get_type(src->buffer) != ggml_backend_cuda_host_buffer_type() ||
@@ -2421,7 +2424,8 @@ static bool ggml_backend_cuda_set_mmid_rows_async(ggml_backend_t backend, const 
         }
     }
     // A regular copy wins on dense results, especially for a single token.
-    if (active > (rows == 10 ? 5 : rows*2/3)) {
+    const int limit = src->ne[2] == 1 ? (qwen4 ? 2 : 5) : rows*2/3;
+    if (active > limit) {
         return false;
     }
 

@@ -47,8 +47,7 @@ static bool test_cost() {
            policy.owed == before;
 }
 
-static bool test_quota() {
-    constexpr int used = 10;
+static bool test_quota(int used, int experts, std::size_t bytes) {
     std::mt19937 rng(324987);
     for (int pct : { 1, 20, 50, 80, 99 }) {
         llama_moe_balance policy;
@@ -58,9 +57,9 @@ static bool test_quota() {
             const int tokens = 2 + rng()%7;
             int left = tokens*used;
             std::vector<int32_t> misses;
-            std::vector<uint32_t> frequency(512);
+            std::vector<uint32_t> frequency(experts);
             while (left > 0) {
-                const int id = (int) misses.size()*5;
+                const int id = (int) misses.size()*5 % experts;
                 const int visits = 1 + rng()%std::min(left, tokens);
                 misses.push_back(id);
                 frequency[id] = visits;
@@ -68,7 +67,7 @@ static bool test_quota() {
             }
             const int count = (int) misses.size();
             const int quota = (total + count)*pct/100 - total*pct/100;
-            const int actual = policy.choose(misses, frequency, 2*1024*1024, tokens, used, quota);
+            const int actual = policy.choose(misses, frequency, bytes, tokens, used, quota);
             total += count;
             host += actual;
             if (actual < 0 || actual > count || policy.owed != total*pct/100 - host ||
@@ -139,7 +138,8 @@ static bool test_layer_budget() {
 }
 
 int main() {
-    if (!test_split_slots() || !test_cost() || !test_quota() || !test_layer_budget()) {
+    if (!test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
+            !test_quota(8, 256, 1664*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
     }
