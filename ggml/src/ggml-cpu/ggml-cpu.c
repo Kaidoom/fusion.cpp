@@ -3324,18 +3324,44 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
             active[count++] = i;
         }
     }
+
+    if (count == 0) {
+        for (int i = ith; i < used*tokens; i += nth) {
+            memset((float *) dst->data + i*n, 0, n*sizeof(float));
+        }
+        return true;
+    }
+
     char * x = p->wdata;
     char * z = x + offset;
+#if defined(__znver5__)
+    // One Q8_0 block per gate/up job reduces the tail when few experts miss the cache.
+    enum { tile = 32 };
+    const bool contiguous = n/nth >= 64;
+
+    // Split adjacent tokens by independent Q8_K blocks to keep more workers busy.
+    const int block = ggml_blck_size(GGML_TYPE_Q8_K);
+    const int blocks = k/block*tokens;
+    const int first = blocks*ith/nth;
+    const int last = blocks*(ith + 1)/nth;
+    if (first < last) {
+        type_traits_cpu[GGML_TYPE_Q8_K].from_float((const float *) in->data + first*block,
+                x + first*ggml_type_size(GGML_TYPE_Q8_K), (last - first)*block);
+    }
+#else
+    enum { tile = 64 };
+    const bool contiguous = false;
+
     for (int t = ith; t < tokens; t += nth) {
         type_traits_cpu[GGML_TYPE_Q8_K].from_float((const float *) in->data + t*k, x + t*row, k);
     }
+#endif
     if (ith == 0) {
         ggml_threadpool_chunk_set(p->threadpool, nth);
     }
     ggml_barrier(p->threadpool);
 
     const ggml_vec_dot_t dot = type_traits_cpu[gate->type].vec_dot;
-    enum { tile = 64 };
     const int tiles = m/tile;
     const size_t tile_bytes = ggml_row_size(GGML_TYPE_Q8_0, tile);
     for (int job = ith; job < count*tiles; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
@@ -3359,14 +3385,16 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     }
     ggml_barrier(p->threadpool);
 
+    // Read one contiguous span per worker when each can process at least 64 rows.
     const ggml_vec_dot_t dot_down = type_traits_cpu[down->type].vec_dot;
-    const int rows = n/tile;
+    const int rows = contiguous ? nth : n/tile;
     for (int job = ith; job < count*rows; job += nth) {
         const int i = active[job/rows];
-        const int start = job%rows*tile;
+        const int start = contiguous ? n*ith/nth : job%rows*tile;
+        const int length = contiguous ? n*(ith + 1)/nth - start : tile;
         const char * w = (const char *) down->data + route[i]*down->nb[2] + start*down->nb[1];
         float * out = (float *) dst->data + i*n + start;
-        for (int j = 0; j < tile; ++j) {
+        for (int j = 0; j < length; ++j) {
             dot_down(m, out + j, 0, w + j*down->nb[1], 0, z + i*mid, 0, 1);
         }
     }

@@ -7877,11 +7877,12 @@ struct test_sparse_ffn : public test_case {
     const int tokens;
     const int routes;
     const ggml_type intermediate;
+    const int width;
 
-    test_sparse_ffn(ggml_type gate_type, ggml_type down_type, int tokens, int routes, ggml_type intermediate = GGML_TYPE_F32) :
-        gate_type(gate_type), down_type(down_type), tokens(tokens), routes(routes), intermediate(intermediate) {}
+    test_sparse_ffn(ggml_type gate_type, ggml_type down_type, int tokens, int routes, ggml_type intermediate = GGML_TYPE_F32, int width = 256) :
+        gate_type(gate_type), down_type(down_type), tokens(tokens), routes(routes), intermediate(intermediate), width(width) {}
 
-    std::string vars() override { return VARS_TO_STR5(gate_type, down_type, tokens, routes, intermediate); }
+    std::string vars() override { return VARS_TO_STR6(gate_type, down_type, tokens, routes, intermediate, width); }
     std::string op_desc(ggml_tensor *) override { return "SPARSE_FFN"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err(ggml_backend_t backend) override {
@@ -7893,12 +7894,12 @@ struct test_sparse_ffn : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int hidden = tokens == 3 ? 640 : 128;
-        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, tokens);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 10, tokens);
         ggml_set_name(ids, "routes");
-        auto * gate = ggml_new_tensor_3d(ctx, gate_type, 256, hidden, 64);
-        auto * up   = ggml_new_tensor_3d(ctx, gate_type, 256, hidden, 64);
-        auto * down = ggml_new_tensor_3d(ctx, down_type, hidden, 256, 64);
+        auto * gate = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
+        auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
+        auto * down = ggml_new_tensor_3d(ctx, down_type, hidden, width, 64);
         auto * a = ggml_mul_mat_id(ctx, gate, x, ids);
         auto * b = ggml_mul_mat_id(ctx, up, x, ids);
         ggml_set_type(a, intermediate);
@@ -14987,6 +14988,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 3, 3, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 2, 3, GGML_TYPE_F32, 2560));
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {
