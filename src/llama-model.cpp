@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
@@ -438,7 +439,15 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
     llm_arch arch = ml.get_arch();
     if (arch == LLM_ARCH_UNKNOWN) {
-        throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
+        const std::string name = ml.get_arch_name();
+        std::string lower = name;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (lower.find("dflash") != std::string::npos) {
+            throw std::runtime_error("unsupported DFlash GGUF architecture '" + name +
+                "'. Use a llama.cpp DFlash export for the matching target model with general.architecture='dflash'. "
+                "Changing the quantization or renaming the architecture alone cannot convert the file.");
+        }
+        throw std::runtime_error("unknown model architecture: '" + name + "'");
     }
 
     return llama_model_create(arch, params);

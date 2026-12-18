@@ -981,6 +981,29 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+llama_layer_input common_dflash_parse_layer_input(const char * feature_source, const char * feature_tap) {
+    auto parse = [](const char * key, const char * value, const char * mean, const char * mixed) {
+        if (!value) {
+            return LLAMA_LAYER_INPUT_NONE;
+        }
+        if (std::strcmp(value, mean) == 0) {
+            return LLAMA_LAYER_INPUT_DEFAULT;
+        }
+        if (std::strcmp(value, mixed) == 0) {
+            return LLAMA_LAYER_INPUT_ATTN_MIX;
+        }
+        throw std::runtime_error(string_format("unsupported %s '%s', expected '%s' or '%s'", key, value, mean, mixed));
+    };
+
+    const auto source = parse("dflash.target.feature_source", feature_source, "mean",        "attn_mix");
+    const auto tap    = parse("dflash.target_feature_tap",    feature_tap,    "layer_input", "attn_input");
+    if (source != LLAMA_LAYER_INPUT_NONE && tap != LLAMA_LAYER_INPUT_NONE && source != tap) {
+        throw std::runtime_error(string_format("conflicting DFlash metadata dflash.target.feature_source='%s' and dflash.target_feature_tap='%s'",
+                feature_source, feature_tap));
+    }
+    return source != LLAMA_LAYER_INPUT_NONE ? source : tap;
+}
+
 bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft, bool allow_device) {
     const llama_model * model = llama_get_model(ctx_dft);
     const int32_t * ids = llama_model_target_layer_ids(model);
@@ -989,20 +1012,18 @@ bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft
         throw std::runtime_error("DFlash model has no target layers");
     }
     char feature[32];
-    const bool declared = llama_model_meta_val_str(model, "dflash.target.feature_source", feature, sizeof(feature)) >= 0;
-    llama_layer_input source = LLAMA_LAYER_INPUT_DEFAULT;
-    if (declared) {
-        if (std::strcmp(feature, "attn_mix") == 0) {
-            source = LLAMA_LAYER_INPUT_ATTN_MIX;
-        } else if (std::strcmp(feature, "mean") != 0) {
-            throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature);
-        }
-    } else if (llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
-        source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
+    char tap[32];
+    const bool has_feature = llama_model_meta_val_str(model, "dflash.target.feature_source", feature, sizeof(feature)) >= 0;
+    const bool has_tap     = llama_model_meta_val_str(model, "dflash.target_feature_tap",     tap,     sizeof(tap))     >= 0;
+    llama_layer_input source = common_dflash_parse_layer_input(has_feature ? feature : nullptr, has_tap ? tap : nullptr);
+    const bool declared = source != LLAMA_LAYER_INPUT_NONE;
+    if (!declared) {
+        source = llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DFLASH2 ?
+            llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt)) : LLAMA_LAYER_INPUT_DEFAULT;
     }
     llama_set_dflash_layer_inputs(ctx_tgt, model, source);
-    const char * name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : "default";
-    LOG_INF("%s: DFlash layer input = %s (%s)\n", __func__, declared ? feature : name, declared ? "draft metadata" : "model default");
+    const char * name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : (declared ? "mean" : "default");
+    LOG_INF("%s: DFlash layer input = %s (%s)\n", __func__, name, declared ? "draft metadata" : "model default");
 
     // The device buffer stores layers in ascending order. The draft expects metadata order.
     const char * env = getenv("LLAMA_DFLASH_DEV");

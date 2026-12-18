@@ -48,7 +48,16 @@ Fusion keeps separate workspaces when the MoE cache can borrow prefill space or 
 
 Check the startup log for the selected `--moe-cache-mib`, the device cache size and the active speculative implementation. The draft can still run if fitting fails, so draft acceptance alone does not confirm that the cache is active.
 
-Both fitting and inference log the layer input used by DFlash. A draft can declare `dflash.target.feature_source` as `attn_mix` (Qwen4Exp only) or `mean` (the usual layer input). For older DFlash2 drafts without this field, Qwen4-35B-A3B uses the mixed attention input. Other targets, including FlashNext, retain their usual input. Check for `DFlash layer input = attn_mix` when testing the original Qwen4-35B-A3B DFlash2 draft.
+Use a DFlash GGUF exported for the matching target with `general.architecture=dflash`. Other runtimes may use a different architecture and tensor layout even for the same quantization. Choose a compatible export or convert the original checkpoint with the target model metadata.
+
+Fitting and inference use the same target feature. Fusion accepts both metadata conventions.
+
+| Target feature | `dflash.target.feature_source` | `dflash.target_feature_tap` |
+|---|---|---|
+| Mixed attention input (Qwen4Exp) | `attn_mix` | `attn_input` |
+| Normal layer input | `mean` | `layer_input` |
+
+If both fields are present they must agree. Unknown values are rejected. If neither is present, Qwen4-35B-A3B DFlash2 uses the mixed attention input. Other targets, including FlashNext, use the normal layer input. Check the `DFlash layer input` log entry when investigating low draft acceptance.
 
 ## Models larger than the RAM
 

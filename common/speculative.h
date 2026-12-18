@@ -4,6 +4,10 @@
 #include "common.h"
 
 struct common_speculative;
+enum llama_layer_input : uint8_t;
+
+// Null means absent. Validate both GGUF keys before changing the target context.
+llama_layer_input common_dflash_parse_layer_input(const char * feature_source, const char * feature_tap);
 
 // Use the same extraction graph when measuring and running a block draft.
 bool common_dflash_set_features(llama_context * ctx_tgt, llama_context * ctx_dft, bool allow_device);
