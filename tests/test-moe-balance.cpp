@@ -30,9 +30,25 @@ static bool test_qwen4_layouts() {
             return false;
         }
     }
+    // GSQ-RCO Q4_K_S has seven pools. Q2_K occurs only with an IQ4_XS down projection.
+    for (const auto type : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS }) {
+        gate.type = up.type = type;
+        down.type = GGML_TYPE_IQ4_XS;
+        if (!llama_moe_qwen4_layout(pool)) {
+            return false;
+        }
+        down.type = GGML_TYPE_Q4_K;
+        if (llama_moe_qwen4_layout(pool) != (type != GGML_TYPE_Q2_K)) {
+            return false;
+        }
+        down.type = GGML_TYPE_Q5_K;
+        if (llama_moe_qwen4_layout(pool)) {
+            return false;
+        }
+    }
     gate.type = up.type = GGML_TYPE_IQ4_XS;
     down.type = GGML_TYPE_Q4_K;
-    if (!llama_moe_qwen4_layout(pool) || llama_moe_qwen4_layout({ &gate, &down })) {
+    if (llama_moe_qwen4_layout({ &gate, &down })) {
         return false;
     }
     up.type = GGML_TYPE_IQ3_S;
@@ -180,10 +196,17 @@ static bool test_layer_budget() {
 
 int main() {
     if (!test_qwen4_layouts() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_quota(8, 256, 1664*1024) || !test_quota(8, 256, 1320*1024) ||
+            !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
+    }
+    // Combined gate, up and down bytes per expert in the seven Q4_K_S pools.
+    for (const int kib : { 1216, 1424, 1456, 1632, 1664, 1696, 1728 }) {
+        if (!test_quota(8, 256, kib*1024)) {
+            fprintf(stderr, "MoE quota test failed for %d KiB experts\n", kib);
+            return 1;
+        }
     }
     return 0;
 }

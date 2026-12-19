@@ -32,12 +32,13 @@ The Qwen4 path is opt-in. It targets the 40-layer Qwen4Exp layout with 256 exper
 
 | Gate and up | Down |
 | --- | --- |
-| IQ4_XS | Q4_K |
+| Q2_K | IQ4_XS |
+| Q3_K, Q4_K or IQ4_XS | IQ4_XS or Q4_K |
 | IQ3_S | IQ3_S or IQ3_XXS |
 | IQ2_XXS | IQ3_S or IQ2_S |
 | IQ3_XXS, IQ2_S, IQ2_XS or IQ1_M | IQ3_S |
 
-This covers the mixed pools in GSQ-RCO IQ3_S. Each pool tracks its own CPU quota. The proportional cache allocation stays in place. FlashNext layer budgets do not apply.
+This covers all seven pools in GSQ-RCO Q4_K_S and all eight in GSQ-RCO IQ3_S. Each pool tracks its own CPU quota. The proportional cache allocation stays in place. FlashNext layer budgets do not apply.
 
 For a single CUDA device, set `LLAMA_MOE_REUSE=1` and `LLAMA_MOE_BALANCE=1` with a CPU miss share strictly between zero and one. Try `--moe-cache-cpu-share 0.75` and compare against `--moe-cache-cpu-share 0` at the same cache size. The share applies to misses once the cache fills. A high hit rate leaves less work to move to the CPU.
 
