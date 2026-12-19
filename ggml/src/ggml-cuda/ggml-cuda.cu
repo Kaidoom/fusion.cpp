@@ -2553,8 +2553,24 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+// Qwen4 verification can end with an in-place add of the fill pass into the hits.
+// With no uploads every fill ID is -1. Skip the tail only when no other node needs its results.
+static bool ggml_cuda_can_skip_moe_fill(const ggml_cgraph * graph, int join, const ggml_tensor * hits) {
+    if (graph->n_nodes != join + 5 || hits->ne[0] != 2048 || hits->ne[1] != 8 || hits->ne[2] != 4 ||
+            hits->ne[3] != 1 || hits->type != GGML_TYPE_F32 || ggml_cuda_fusion_disabled()) {
+        return false;
+    }
+    const ggml_tensor * down = graph->nodes[join + 3];
+    const ggml_tensor * sum  = graph->nodes[join + 4];
+    return sum->src[0] == hits && sum->src[1] == down && sum->data == hits->data &&
+           sum->type == hits->type && ggml_are_same_shape(sum, hits) && ggml_are_same_stride(sum, hits) &&
+           down->src[2] == graph->nodes[join]->src[2] && down->src[2] == graph->nodes[join + 1]->src[2] &&
+           ggml_can_fuse_subgraph(graph, join, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU,
+                                                GGML_OP_MUL_MAT_ID, GGML_OP_ADD }, { join + 4 });
+}
+
 // The host cache planner has synchronized the router read, including all previous uses of these banks.
-// A zero-byte call on an all-hit layer keeps the wait node in the same place on graph replays.
+// A zero-byte call marks a pass without any new slots.
 static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggml_cgraph * graph,
         ggml_tensor * bank, const ggml_tensor * host, size_t dst_offset, size_t src_offset, size_t size) {
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
@@ -2595,6 +2611,7 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
             return false;
         }
         streams.moe_join = join;
+        streams.moe_skip_fill = size == 0 && ggml_cuda_can_skip_moe_fill(graph, join, first[2]);
         ggml_cuda_set_device(ctx->device);
         if (!streams.moe_stream) {
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams.moe_stream, cudaStreamNonBlocking));
@@ -2603,6 +2620,7 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
         streams.moe_graph = graph;
     }
     if (size > 0) {
+        streams.moe_skip_fill = false;
         GGML_ASSERT(dst_offset <= ggml_nbytes(bank) && size <= ggml_nbytes(bank) - dst_offset);
         GGML_ASSERT(src_offset <= ggml_nbytes(host) && size <= ggml_nbytes(host) - src_offset);
         CUDA_CHECK(cudaMemcpyAsync((char *) bank->data + dst_offset, (const char *) host->data + src_offset,
@@ -2668,11 +2686,8 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph * cgraph) {
     bool res = false;
-
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
@@ -2977,8 +2992,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
-                // An external event node waits for the new uploads on each replay.
                 if (stream_ctx.moe_graph && i == stream_ctx.moe_join) {
+                    if (stream_ctx.moe_skip_fill) {
+                        break;
+                    }
+                    // An external event node waits for the new uploads on each replay.
                     CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), stream_ctx.moe_ready, use_cuda_graph ? cudaEventWaitExternal : 0));
                 }
 #endif
@@ -3088,7 +3106,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
 
     auto & streams = cuda_ctx->stream_context();
-    if (streams.moe_graph) {
+    if (streams.moe_graph && (!streams.moe_skip_fill || streams.moe_graph != cgraph)) {
         CUDA_CHECK(cudaEventRecord(streams.moe_ready, streams.moe_stream));
         if (streams.moe_graph != cgraph) {
             // An evaluation callback can submit a view of the split.
@@ -3102,7 +3120,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    // Cache the shortened replay separately so an empty pass cannot suppress a later upload wait.
+    graph_key = streams.moe_graph && streams.moe_skip_fill ? cgraph->nodes[streams.moe_join] : ggml_cuda_graph_get_key(cgraph);
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
@@ -3119,7 +3138,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool properties_changed = ggml_cuda_graph_update_required(graph, cgraph);
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call

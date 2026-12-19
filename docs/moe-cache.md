@@ -44,6 +44,8 @@ For a single CUDA device, set `LLAMA_MOE_REUSE=1` and `LLAMA_MOE_BALANCE=1` with
 
 On a single Ada GPU with CUDA 12 or later, four-token batches (for example, three DFlash2 proposals and one target token) can process hits while a second stream uploads missing experts from pinned memory. Other batch sizes keep the ordinary upload path. With balancing enabled, overlap defaults to on for a single IQ4_XS pool and off for the other Qwen4 layouts. Set `GGML_CUDA_MOE_OVERLAP=1` to try overlap or `0` to disable it. With a high cache hit rate, the extra GPU pass can take longer than the uploads it hides. Use `LLAMA_MOE_STATS=1` to check for `overlapping CUDA expert uploads with cached routes` in the log.
 
+If a four-token Qwen4 batch has no new expert slots to upload, the fill pass would add zeros to the hits. CUDA can skip that pass when the sum reuses the hit buffer and the intermediate results have no other consumers. CUDA graphs keep separate replays for the two paths. A later upload still waits for its transfer before reading the new slots.
+
 To reproduce the hybrid test, also set `LLAMA_MOE_SHARED=1` to schedule the shared expert alongside CPU work and `GGML_CUDA_MOE_SPARSE_UPLOAD=1` to copy only active CPU results when possible. Keep the draft depth, cache size and sampling settings fixed when comparing the two paths.
 
 ### FlashNext IQ3_S layer budgets

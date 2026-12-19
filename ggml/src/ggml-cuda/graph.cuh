@@ -217,6 +217,7 @@ struct ggml_cuda_concurrent_event {
 struct ggml_cuda_stream_context {
     // Join the upload stream at the first matmul that consumes newly filled slots.
     int moe_join = -1;
+    bool moe_skip_fill = false;
     cudaStream_t moe_stream = nullptr;
     cudaEvent_t moe_ready = nullptr;
     const ggml_cgraph * moe_graph = nullptr;
