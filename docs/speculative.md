@@ -112,7 +112,10 @@ See:
 
 With `--backend-sampling`, Fusion can use CUDA to select target candidates while the CPU handles the reasoning budget, grammar, final sampling and speculative acceptance. The server logs `GPU preselection` when it enables this path. To compare with CPU sampling, set `"backend_sampling": false` in the request.
 
-The fast path requires one CUDA device, one server slot, at most eight output rows per batch and a top-k value between 1 and 128. It applies to speculative requests with a reasoning budget or grammar. Requests for log probabilities, explicit token biases and active filters that change scores before top-k use the regular path.
+This optimization requires one CUDA device, a single slot and at most eight output rows per batch. It applies to speculative requests with a reasoning budget or grammar. Requests for log probabilities or explicit token biases use the regular path.
+
+- When top-k is the first active filter, it must select between 1 and 128 tokens.
+- When top-k is disabled and min-p is the first active filter, CUDA returns up to 128 candidates. The CPU uses them only if the lowest returned score is strictly below the min-p cutoff. Otherwise it reads the full vocabulary. This preserves the original sampling order and allows more than 128 tokens to survive. Models with suppressed tokens and requests with `min_keep` above one use the regular path for min-p.
 
 The GPU keeps a copy of the full scores for the current batch. This takes four bytes per vocabulary entry per reserved output row. A budget can force a token outside the shortlist even after earlier rows were accepted. Grammar-first sampling, grammar retries, tied scores and split batches can also use the full scores. A constraint never limits the available vocabulary to the GPU shortlist.
 

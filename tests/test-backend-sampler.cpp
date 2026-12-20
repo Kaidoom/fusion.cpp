@@ -2133,6 +2133,63 @@ static void test_verification_preselection(const test_params & params) {
     common_sampler_accept(reference.get(), 1, true);
     GGML_ASSERT(common_sampler_sample(reference.get(), ctx, 0) == first);
 
+    auto mp = sp;
+    mp.top_k = 0;
+    mp.top_p = 1.0f;
+    mp.min_p = 0.005f;
+    int32_t n_skip = 0;
+    llama_vocab_get_suppress_tokens(test_ctx.vocab, &n_skip);
+    // Use a short list so the small test vocabulary also exercises the fallback.
+    const auto width = std::min(16u, count(mp));
+    GGML_ASSERT(n_skip ? width == 0 : width > 0);
+    altered = mp;
+    altered.min_p = 0.0f;
+    GGML_ASSERT(count(altered) == 0);
+    altered = mp;
+    altered.min_keep = 2;
+    GGML_ASSERT(count(altered) == 0);
+    altered = mp;
+    altered.top_p = 0.95f;
+    GGML_ASSERT(count(altered) == 0);
+    altered = mp;
+    altered.typ_p = 0.98f;
+    GGML_ASSERT(count(altered) == 0);
+    altered = mp;
+    altered.samplers = {COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_MIN_P};
+    GGML_ASSERT(count(altered) == 0);
+
+    if (width > 1 && llama_set_preselection(ctx, width)) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        llama_synchronize(ctx);
+        GGML_ASSERT(llama_get_preselection_ith(ctx, 0, &ids, &scores) == width);
+        const auto bounds = std::minmax_element(scores, scores + width);
+        const float span = *bounds.second - *bounds.first;
+        if (span > 0.001f && span < 60.0f) {
+            // First keep a subset, then force a full readback from the same row.
+            const auto sample = [&](float threshold) {
+                auto config = mp;
+                config.min_p = threshold;
+                common_sampler_ptr smpl(common_sampler_init(params.model.get(), config));
+                const llama_token id = common_sampler_sample(smpl.get(), ctx, 0);
+                const auto * arr = common_sampler_get_candidates(smpl.get(), false);
+                std::vector<llama_token> order;
+                for (size_t i = 0; i < arr->size; ++i) {
+                    order.push_back(arr->data[i].id);
+                }
+                return std::make_pair(id, order);
+            };
+            const auto narrow = sample(expf(-0.5f*span));
+            GGML_ASSERT(llama_get_preselection_ith(ctx, 0, &ids, &scores) == width);
+            const auto wide = sample(expf(-span - 1.0f));
+            GGML_ASSERT(llama_get_preselection_ith(ctx, 0, &ids, &scores) == 0);
+            GGML_ASSERT(narrow.second.size() < width && wide.second.size() >= width);
+            GGML_ASSERT(narrow == sample(expf(-0.5f*span)));
+            GGML_ASSERT(wide == sample(expf(-span - 1.0f)));
+            printf("backend min-p preselection and fallback test PASSED\n");
+        }
+    }
+
     llama_set_preselection(ctx, 0);
     GGML_ASSERT(llama_get_preselection_ith(ctx, 0, &ids, &scores) == 0);
     printf("backend verification preselection test PASSED\n");

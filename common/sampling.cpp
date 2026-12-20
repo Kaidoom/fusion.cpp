@@ -147,6 +147,21 @@ struct common_sampler {
             cur[i] = {ids[i], scores[i], 0.0f};
         }
 
+        if (params.top_k <= 0) {
+            // A tie at the min-p boundary may extend beyond the last returned candidate.
+            const auto bounds = std::minmax_element(cur.begin(), cur.end(), [](const auto & a, const auto & b) {
+                return a.logit < b.logit;
+            });
+            if (!(bounds.first->logit < bounds.second->logit + logf(params.min_p))) {
+                return false;
+            }
+
+            // Unsorted min-p preserves vocabulary order, including the order used for random draws.
+            std::sort(cur.begin(), cur.end(), [](const auto & a, const auto & b) { return a.id < b.id; });
+            cur_p = {cur.data(), cur.size(), -1, false};
+            return true;
+        }
+
         // Keep the CPU sampler's tie breaking, including ties at the top-k boundary.
         std::sort(cur.begin(), cur.end(), [](const auto & a, const auto & b) { return a.logit > b.logit; });
         for (uint32_t i = 1; i < n; ++i) {
@@ -627,11 +642,11 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 uint32_t common_sampler_preselect_k(const common_sampler * gsmpl, const llama_vocab * vocab) {
     const auto & p = gsmpl->params;
     if ((!gsmpl->rbudget && !gsmpl->grmr) || p.n_probs || p.mirostat ||
-            p.top_k <= 0 || p.top_k > 128 || !p.logit_bias.empty()) {
+            p.top_k > 128 || !p.logit_bias.empty()) {
         return 0;
     }
 
-    // Only inactive filters may precede top-k. Reserve one extra score to detect boundary ties.
+    // Only inactive filters may precede the first cutoff.
     for (auto type : p.samplers) {
         switch (type) {
             case COMMON_SAMPLER_TYPE_PENALTIES:
@@ -650,9 +665,32 @@ uint32_t common_sampler_preselect_k(const common_sampler * gsmpl, const llama_vo
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TOP_K: {
+                if (p.top_k <= 0) {
+                    break;
+                }
+                // Reserve one extra score to detect boundary ties.
                 int32_t n_suppress = 0;
                 llama_vocab_get_suppress_tokens(vocab, &n_suppress);
                 return n_suppress <= 128 ? p.top_k + n_suppress + 1 : 0;
+            }
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (!(p.typ_p >= 1.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (!(p.top_p >= 1.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P: {
+                if (p.top_k > 0 || !(p.min_p > 0.0f && p.min_p <= 1.0f) || p.min_keep > 1) {
+                    return 0;
+                }
+                int32_t n_suppress = 0;
+                llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+                // This bounds the transfer, not the number of tokens that min-p can keep.
+                return n_suppress == 0 ? 128 : 0;
             }
             default:
                 return 0;
