@@ -907,6 +907,8 @@ public:
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
+    ggml_tensor * all_rows      = nullptr; // shared row list when all pools fit
+    ggml_tensor * all_mask      = nullptr;
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
@@ -1085,9 +1087,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // Always update each layer's keys. Later batches may need to rank the pools.
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // When every pool fits, only visibility and the tail determine the rows. Build them once per graph.
+    // The row-list op restores pool order even when the scores are tied.
+    if (inp_kpool->n_group == 1 && n_tokens <= 8 && n_pool <= hparams.indexer_top_k / kpool &&
+            !cparams.training && !cparams.cb_eval && model.n_devices() == 1 && model.n_gpu_layers() >= hparams.n_layer()) {
+        if (!inp_kpool->all_mask) {
+            const int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, 1);
+            ggml_tensor * score = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
+            ggml_tensor * picks = ggml_top_k(ctx0, score, n_pool);
+            auto rows = [&](ggml_type type) {
+                ggml_tensor * t = qsa_top_k_rows(ctx0, picks, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                        inp_kpool->n_kv, n_res, 1, type);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, t, il});
+                return t;
+            };
+            inp_kpool->all_rows = rows(GGML_TYPE_I32);
+            inp_kpool->all_mask = rows(GGML_TYPE_F16);
+        }
+        *sel_rows = inp_kpool->all_rows;
+        return inp_kpool->all_mask;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
