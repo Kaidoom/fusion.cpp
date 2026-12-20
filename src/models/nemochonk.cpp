@@ -214,6 +214,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
     auto * x = build_inp_embd(model.tok_embd);
 
+    res->t_layer_inp[0] = x;
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
@@ -253,8 +254,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+
+        // DFlash2 consumes the readout after block il as layer input il + 1.
+        if (il + 1 < n_layer && (size_t) (il + 1) < cparams.embeddings_layer_inp.size() &&
+                cparams.embeddings_layer_inp[il + 1] != LLAMA_LAYER_INPUT_NONE) {
+            auto * feature = read(model.hc_head_read, model.output_norm, il);
+            res->t_layer_inp[il + 1] = feature;
+            cb(feature, "layer_inp", il + 1);
+            ggml_build_forward_expand(gf, feature);
+        }
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * result = read(model.hc_head_read, model.output_norm, -1);
+    res->t_layer_inp[n_layer] = result;
+    return result;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
