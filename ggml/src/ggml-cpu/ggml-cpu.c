@@ -3264,6 +3264,9 @@ struct ggml_cplan ggml_graph_plan(
 
 
 static bool ggml_cpu_sparse_ffn = false;
+#ifdef GGML_CPU_SPARSE_MMVQ
+static bool ggml_cpu_sparse_mmvq = false;
+#endif
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
 // Compute only the CPU routes. Quantize each input once and feed the gate and up rows directly to SwiGLU.
@@ -3291,8 +3294,15 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     const struct ggml_tensor * gate = a->src[0];
     const struct ggml_tensor * up = b->src[0];
     const struct ggml_tensor * down = dst->src[0];
+#ifdef GGML_CPU_SPARSE_MMVQ
+    const bool mmvq = ggml_cpu_sparse_mmvq && gate->ne[0] == 2560 && gate->ne[1] == 640 &&
+                      down->ne[0] == 640 && down->ne[1] == 2560;
+#else
+    const bool mmvq = false;
+#endif
     if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != down->ne[2] ||
-            (gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S && gate->type != GGML_TYPE_IQ3_S && gate->type != GGML_TYPE_IQ4_XS) ||
+            (gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S && gate->type != GGML_TYPE_IQ3_S && gate->type != GGML_TYPE_IQ4_XS &&
+             !(mmvq && gate->type == GGML_TYPE_Q2_0)) ||
             (down->type != GGML_TYPE_IQ4_NL && down->type != GGML_TYPE_Q2_0) ||
             gate->ne[1] % 64 || down->ne[1] % 64 || gate->ne[2] < 64 || gate->ne[2] > 512 ||
             gate->ne[0] > 65536 || gate->ne[1] > 65536 || down->ne[1] > 65536 ||
@@ -3302,7 +3312,20 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
 
     const int k = gate->ne[0], m = gate->ne[1], n = down->ne[1];
     const int used = ids->ne[0], tokens = ids->ne[1];
-    const size_t row = ggml_row_size(GGML_TYPE_Q8_K, k);
+    const enum ggml_type input_type = mmvq ? GGML_TYPE_Q8_0 : GGML_TYPE_Q8_K;
+    const size_t row = ggml_row_size(input_type, k);
+    ggml_vec_dot_t dot = type_traits_cpu[gate->type].vec_dot;
+    ggml_vec_dot_t dot_down = type_traits_cpu[down->type].vec_dot;
+    ggml_from_float_t pack = type_traits_cpu[input_type].from_float;
+#ifdef GGML_CPU_SPARSE_MMVQ
+    if (mmvq) {
+        dot = ggml_sparse_mmvq_dot(gate->type, tokens);
+        dot_down = ggml_sparse_mmvq_dot(down->type, tokens);
+        if (gate->type != GGML_TYPE_Q2_0) {
+            pack = ggml_sparse_pack_q8;
+        }
+    }
+#endif
     const size_t mid = ggml_row_size(GGML_TYPE_Q8_0, m);
     const size_t offset = GGML_PAD(row*tokens, 64);
     if (offset + mid*used*tokens > p->wsize) {
@@ -3339,21 +3362,20 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     enum { tile = 32 };
     const bool contiguous = n/nth >= 64;
 
-    // Split adjacent tokens by independent Q8_K blocks to keep more workers busy.
+    // Split adjacent tokens by independent 256-element blocks to keep more workers busy.
     const int block = ggml_blck_size(GGML_TYPE_Q8_K);
     const int blocks = k/block*tokens;
     const int first = blocks*ith/nth;
     const int last = blocks*(ith + 1)/nth;
     if (first < last) {
-        type_traits_cpu[GGML_TYPE_Q8_K].from_float((const float *) in->data + first*block,
-                x + first*ggml_type_size(GGML_TYPE_Q8_K), (last - first)*block);
+        pack((const float *) in->data + first*block, x + first*ggml_row_size(input_type, block), (last - first)*block);
     }
 #else
     enum { tile = 64 };
     const bool contiguous = false;
 
     for (int t = ith; t < tokens; t += nth) {
-        type_traits_cpu[GGML_TYPE_Q8_K].from_float((const float *) in->data + t*k, x + t*row, k);
+        pack((const float *) in->data + t*k, x + t*row, k);
     }
 #endif
     if (ith == 0) {
@@ -3361,7 +3383,6 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     }
     ggml_barrier(p->threadpool);
 
-    const ggml_vec_dot_t dot = type_traits_cpu[gate->type].vec_dot;
     const int tiles = m/tile;
     const size_t tile_bytes = ggml_row_size(GGML_TYPE_Q8_0, tile);
     for (int job = ith; job < count*tiles; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
@@ -3386,7 +3407,6 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     ggml_barrier(p->threadpool);
 
     // Read one contiguous span per worker when each can process at least 64 rows.
-    const ggml_vec_dot_t dot_down = type_traits_cpu[down->type].vec_dot;
     const int rows = contiguous ? nth : n/tile;
     for (int job = ith; job < count*rows; job += nth) {
         const int i = active[job/rows];
@@ -4279,7 +4299,10 @@ void ggml_cpu_init(void) {
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
             env = getenv("GGML_CPU_SPARSE_FFN");
             const char * forced = getenv("GGML_CPU_TILED_MM_FORCE");
-            ggml_cpu_sparse_ffn = env && atoi(env) == 1 && !(forced && atoi(forced));
+            ggml_cpu_sparse_ffn = env && (atoi(env) == 1 || atoi(env) == 2) && !(forced && atoi(forced));
+#ifdef GGML_CPU_SPARSE_MMVQ
+            ggml_cpu_sparse_mmvq = env && atoi(env) == 2;
+#endif
         }
 
         is_first_call = false;

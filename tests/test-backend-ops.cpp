@@ -14992,6 +14992,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 3, 3, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 2, 3, GGML_TYPE_F32, 2560));
+    const char * sparse_mode = getenv("GGML_CPU_SPARSE_FFN");
+    if (sparse_mode && atoi(sparse_mode) == 2) {
+        for (ggml_type gate : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0}) {
+            const auto down = gate == GGML_TYPE_Q2_0 || gate == GGML_TYPE_IQ3_XXS ? GGML_TYPE_Q2_0 : GGML_TYPE_IQ4_NL;
+            test_cases.emplace_back(new test_sparse_ffn(gate, down, 3, 3, GGML_TYPE_F32, 2560));
+        }
+    }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {

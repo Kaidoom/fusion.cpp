@@ -11,6 +11,14 @@
 extern "C" {
 #endif
 
+// Zen 5 sparse experts can use the same activation groups and reduction order as CUDA MMVQ.
+#if defined(__znver5__) && defined(__AVX512VBMI__) && defined(__AVX512BITALG__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define GGML_CPU_SPARSE_MMVQ
+#include "ggml-cpu.h"
+void ggml_sparse_pack_q8(const float * in, void * out, int64_t n);
+ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens);
+#endif
+
 // Quantization
 void quantize_row_q1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);

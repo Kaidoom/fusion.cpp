@@ -76,6 +76,8 @@ env LLAMA_MOE_REUSE=1 LLAMA_MOE_BORROW=1 LLAMA_MOE_ELASTIC=1 \
 
 On one Ada GPU with CUDA 12 or later, try `--moe-cache-cpu-share 0.75` for FlashNext IQ3_S. With the settings above, both 0.75 and 0.8 let Fusion compute cached experts while a separate CUDA stream uploads missing weights. This path handles three-token batches, including verification of two drafts. Look for `overlapping CUDA expert uploads with cached routes` in the server log. Set `GGML_CUDA_MOE_OVERLAP=0` to compare with serial uploads at the same CPU share.
 
+For FlashNext on a Zen 5 build with AVX-512 VBMI, BITALG and VNNI, set `GGML_CPU_SPARSE_FFN=2` to try closer agreement with CUDA when an expert moves between devices. This uses 32-element activation scales and follows the CUDA matrix-vector reduction order for eligible 2,560 by 640 sparse experts. It leaves the model files, routing and sampling rules unchanged. Small floating-point differences can still alter a response. Set the variable to `1` for the original sparse CPU path. Mode 2 falls back to mode 1 outside the supported cases.
+
 For Qwen4-35B-A3B on the same machine, the best balance in our tests used a GPU-resident input embedding table, CPU share 0, a 1,728 MiB fit target and a maximum of three draft tokens. The FlashNext environment switches are unnecessary for that setup.
 
 ## Measurements
