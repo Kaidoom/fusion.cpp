@@ -7892,15 +7892,24 @@ struct test_sparse_ffn : public test_case {
         return 5e-4;
     }
 
+    int n_experts() const { return gate_type == GGML_TYPE_MXFP4 ? 16 : 64; }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int hidden = width == 2048 ? 512 : (tokens == 3 ? 640 : 128);
         const int used = width == 2048 ? 8 : 10;
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
         ggml_set_name(ids, "routes");
-        auto * gate = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
-        auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
-        auto * down = ggml_new_tensor_3d(ctx, down_type, hidden, width, 64);
+        if (gate_type == GGML_TYPE_MXFP4) {
+            auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, 4096, n_experts());
+            auto * down = ggml_new_tensor_3d(ctx, down_type, 4096, width, n_experts());
+            auto * a = ggml_mul_mat_id(ctx, up, x, ids);
+            auto * cap = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f/16.0f)), 16.0f);
+            return ggml_mul_mat_id(ctx, down, ggml_sqr(ctx, ggml_relu(ctx, cap)), ids);
+        }
+        auto * gate = ggml_new_tensor_3d(ctx, gate_type, width, hidden, n_experts());
+        auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, hidden, n_experts());
+        auto * down = ggml_new_tensor_3d(ctx, down_type, hidden, width, n_experts());
         auto * a = ggml_mul_mat_id(ctx, gate, x, ids);
         auto * b = ggml_mul_mat_id(ctx, up, x, ids);
         ggml_set_type(a, intermediate);
@@ -7910,12 +7919,12 @@ struct test_sparse_ffn : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, 64, true);
+        init_mul_mat_id_tensors(ctx, n_experts(), true);
         auto * ids = ggml_get_tensor(ctx, "routes");
         std::vector<int32_t> values(ggml_nelements(ids), -1);
         for (size_t i = 0; i < values.size(); ++i) {
             if (int(i % ids->ne[0]) < routes) {
-                values[i] = (i % 5)*13;
+                values[i] = gate_type == GGML_TYPE_MXFP4 ? (i % 10)*3 % n_experts() : (i % 5)*13;
             }
         }
         ggml_backend_tensor_set(ids, values.data(), 0, ggml_nbytes(ids));
@@ -14995,6 +15004,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 2, 3, GGML_TYPE_F32, 2560));
     const char * sparse_mode = getenv("GGML_CPU_SPARSE_FFN");
     if (sparse_mode && atoi(sparse_mode) == 2) {
+        for (int routes : {0, 1, 3, 10}) {
+            test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, routes <= 1 ? 1 : 2, routes, GGML_TYPE_F32, 768));
+        }
         for (ggml_type gate : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0}) {
             const auto down = gate == GGML_TYPE_Q2_0 || gate == GGML_TYPE_IQ3_XXS ? GGML_TYPE_Q2_0 : GGML_TYPE_IQ4_NL;
             test_cases.emplace_back(new test_sparse_ffn(gate, down, 3, 3, GGML_TYPE_F32, 2560));

@@ -3435,6 +3435,118 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     return true;
 }
 
+#ifdef GGML_CPU_SPARSE_MMVQ
+// The latent MXFP4 experts apply squared ReLU after a tanh soft cap.
+static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, const struct ggml_compute_params * p) {
+    const enum ggml_op ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
+                                 GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
+    const int output = idx + 6;
+    if (!ggml_can_fuse_subgraph(graph, idx, 7, ops, &output, 1)) {
+        return false;
+    }
+    struct ggml_tensor * const * nodes = graph->nodes + idx;
+    struct ggml_tensor * dst = nodes[6];
+    const struct ggml_tensor * up   = nodes[0]->src[0];
+    const struct ggml_tensor * in   = nodes[0]->src[1];
+    const struct ggml_tensor * ids  = nodes[0]->src[2];
+    const struct ggml_tensor * down = dst->src[0];
+    enum { k = 768, m = 4096, used = 10, tile = 128 };
+    if (up->type != GGML_TYPE_MXFP4 || down->type != GGML_TYPE_MXFP4 ||
+            up->op != GGML_OP_NONE || down->op != GGML_OP_NONE ||
+            up->ne[0] != k || up->ne[1] != m || down->ne[0] != m || down->ne[1] != k ||
+            up->ne[2] != down->ne[2] || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) ||
+            ids->type != GGML_TYPE_I32 || ids->ne[0] != used || ids->ne[1] < 1 || ids->ne[1] > 2 ||
+            !ggml_is_contiguous(ids) || in->type != GGML_TYPE_F32 || in->ne[1] != 1 ||
+            in->ne[2] != ids->ne[1] || in->ne[3] != 1 || !ggml_is_contiguous(in) ||
+            nodes[0]->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            nodes[0]->src[3] || nodes[0]->src[4] || dst->src[3] || dst->src[4] ||
+            dst->src[1] != nodes[5] || dst->src[2] != ids || !ggml_is_contiguous(dst) ||
+            ggml_get_unary_op(nodes[2]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nodes[4]) != GGML_UNARY_OP_RELU ||
+            ggml_get_op_params_f32(nodes[1], 0) != 1.0f/16.0f || ggml_get_op_params_f32(nodes[1], 1) != 0.0f ||
+            ggml_get_op_params_f32(nodes[3], 0) != 16.0f || ggml_get_op_params_f32(nodes[3], 1) != 0.0f) {
+        return false;
+    }
+    for (int j = 1; j <= 5; ++j) {
+        if (nodes[j]->type != GGML_TYPE_F32 || nodes[j]->src[0] != nodes[j-1]) {
+            return false;
+        }
+    }
+
+    const int tokens = ids->ne[1];
+    const int ith = p->ith, nth = p->nth;
+    const int32_t * route = ids->data;
+    int active[2*used];
+    int count = 0;
+    for (int i = 0; i < tokens*used; ++i) {
+        GGML_ASSERT(route[i] >= -1 && route[i] < up->ne[2]);
+        if (route[i] >= 0) {
+            active[count++] = i;
+        }
+    }
+    const size_t row = ggml_row_size(GGML_TYPE_Q8_0, k);
+    const size_t mid = ggml_row_size(GGML_TYPE_Q8_0, m);
+    const size_t offset = GGML_PAD(tokens*row, 64);
+    if (offset + count*mid > p->wsize) {
+        return false;
+    }
+
+    char * x = p->wdata;
+    char * z = x + offset;
+    const ggml_vec_dot_t dot = ggml_sparse_mmvq_dot(GGML_TYPE_MXFP4, tokens);
+    if (count > 0) {
+        for (int t = ith; t < tokens; t += nth) {
+            ggml_sparse_pack_q8((const float *) in->data + t*k, x + t*row, k);
+        }
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(p->threadpool, nth);
+        }
+        ggml_barrier(p->threadpool);
+    }
+
+    for (int i = ith; i < used*tokens; i += nth) {
+        if (route[i] < 0) {
+            memset((float *) dst->data + i*k, 0, k*sizeof(float));
+        }
+    }
+    if (count == 0) {
+        return true;
+    }
+
+    // Keep each up tile local until its quantized activations are ready for the down projection.
+    const int jobs = count*(m/tile);
+    for (int job = ith; job < jobs; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
+        const int id = job/(m/tile);
+        const int i = active[id];
+        const int start = job%(m/tile)*tile;
+        const char * w = (const char *) up->data + route[i]*up->nb[2] + start*up->nb[1];
+        float y[tile];
+        for (int j = 0; j < tile; ++j) {
+            dot(k, y + j, 0, w + j*up->nb[1], 0, x + (i/used)*row, 0, 1);
+            const float v = y[j] > 0.0f ? 16.0f*tanhf(y[j]*(1.0f/16.0f)) : 0.0f;
+            y[j] = v*v;
+        }
+        for (int j = 0; j < tile; j += 32) {
+            ggml_sparse_pack_q8_tile(y + j, z + id*mid, (start + j)/32);
+        }
+    }
+    ggml_barrier(p->threadpool);
+
+    // The up projection advanced the shared counter once per job. Reuse it after the barrier.
+    enum { block = 16 };
+    for (int job = ith; job < count*(k/block); job = ggml_threadpool_chunk_add(p->threadpool, 1) - jobs) {
+        const int id = job/(k/block);
+        const int i = active[id];
+        const int start = job%(k/block)*block;
+        const char * w = (const char *) down->data + route[i]*down->nb[2];
+        float * out = (float *) dst->data + i*k;
+        for (int j = start; j < start + block; ++j) {
+            dot(m, out + j, 0, w + j*down->nb[1], 0, z + id*mid, 0, 1);
+        }
+    }
+    return true;
+}
+#endif
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static int ggml_cpu_try_fuse_ops(
@@ -3449,8 +3561,15 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
-    if (ggml_cpu_sparse_ffn && node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_try_sparse_ffn(cgraph, node_n, params)) {
-        return 3;
+    if (ggml_cpu_sparse_ffn && node->op == GGML_OP_MUL_MAT_ID) {
+#ifdef GGML_CPU_SPARSE_MMVQ
+        if (ggml_cpu_sparse_mmvq && node->src[0]->type == GGML_TYPE_MXFP4 && ggml_cpu_try_mxfp4_ffn(cgraph, node_n, params)) {
+            return 6;
+        }
+#endif
+        if (ggml_cpu_try_sparse_ffn(cgraph, node_n, params)) {
+            return 3;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM) {

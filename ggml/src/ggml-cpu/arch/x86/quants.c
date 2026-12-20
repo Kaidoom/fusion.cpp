@@ -4734,6 +4734,33 @@ static inline void sparse_iq4_nl_impl(DOT_PARAMS, bool single) {
     *r       = hsum_float_8(_mm256_add_ps(a, b));
 }
 
+// Two adjacent MXFP4 blocks occupy the two halves of the accumulator, as in the AVX2 dot product.
+static void sparse_mxfp4(DOT_PARAMS) {
+    DOT_UNUSED;
+    const block_mxfp4 * x = vx;
+    const sparse_q8 * y = vy;
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_fp4));
+    __m512 acc = _mm512_setzero_ps();
+    for (int i = 0; i < n/QK_K; ++i) {
+        for (int j = 0; j < 8; j += 2) {
+            const block_mxfp4 * b = x + 8*i + j;
+            const __m512i lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) b[0].qs));
+            const __m512i hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) b[1].qs));
+            const __m512i p = _mm512_mask_blend_epi32(0xff00, lo, hi);
+            const __m512i q = _mm512_mask_blend_epi32(0xf0f0, p, _mm512_srli_epi16(p, 4));
+            const __m512i w = _mm512_shuffle_epi8(lut, _mm512_and_si512(q, _mm512_set1_epi8(15)));
+            const __m512i a = _mm512_loadu_si512(y[i].qs + 32*j);
+            const __m512i v = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(w), _mm512_setzero_si512(), a);
+            const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), v);
+            const float d0 = GGML_CPU_E8M0_TO_FP32_HALF(b[0].e) * GGML_CPU_FP16_TO_FP32(y[i].d[j]);
+            const float d1 = GGML_CPU_E8M0_TO_FP32_HALF(b[1].e) * GGML_CPU_FP16_TO_FP32(y[i].d[j+1]);
+            const __m512 scale = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(d0), _mm512_set1_ps(d1));
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), scale, acc);
+        }
+    }
+    *r = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1)));
+}
+
 #    define SPARSE_VARIANTS(fn)                              \
         static void fn##_one(DOT_PARAMS) {                   \
             fn##_impl(n, r, bs, vx, bx, vy, by, nrc, true);  \
@@ -4753,6 +4780,8 @@ SPARSE_VARIANTS(sparse_q3_k)
 
 ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
     switch (type) {
+        case GGML_TYPE_MXFP4:
+            return sparse_mxfp4;
         case GGML_TYPE_IQ3_S:
             return tokens == 1 ? sparse_iq3_s_one : sparse_iq3_s_many;
         case GGML_TYPE_IQ3_XXS:
