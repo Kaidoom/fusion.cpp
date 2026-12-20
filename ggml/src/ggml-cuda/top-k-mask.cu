@@ -175,6 +175,24 @@ static __global__ void top_k_rows_kernel(
     }
     __syncthreads();
 
+    // Qwen4 selects 512 pools. Sort the shared IDs once per tile instead of ranking each cell.
+    // Equal IDs expand to identical cells, so tie order does not affect the result.
+    const bool sorted = n_top == 512 && blockDim.x == 256;
+    if (sorted) {
+        for (int span = 2; span <= 512; span *= 2) {
+            for (int step = span / 2; step > 0; step /= 2) {
+                const int lo = 2*threadIdx.x - (threadIdx.x & (step - 1));
+                const int hi = lo + step;
+                const int32_t a = picks[lo], b = picks[hi];
+                if ((a > b) != ((lo & span) != 0)) {
+                    picks[lo] = b;
+                    picks[hi] = a;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
     const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
     if (e < n_res) {
         int32_t c = -1;
@@ -182,11 +200,13 @@ static __global__ void top_k_rows_kernel(
         if (e < n_top*n_blk) {
             const int64_t k = e / n_blk;
             const int32_t p = picks[k];
-            int64_t r = 0;
-            for (int64_t j = 0; j < n_top; ++j) {
-                r += picks[j] < p || (picks[j] == p && j < k);
+            if (!sorted) {
+                int64_t r = 0;
+                for (int64_t j = 0; j < n_top; ++j) {
+                    r += picks[j] < p || (picks[j] == p && j < k);
+                }
+                d = r*n_blk + e % n_blk;
             }
-            d = r*n_blk + e % n_blk;
             bool live = p >= 0 && p < n_pick;
             if (live && score) {
                 live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
