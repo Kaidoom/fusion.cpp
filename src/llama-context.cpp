@@ -889,6 +889,36 @@ bool llama_context::sched_new(const sched_params & params) {
     return true;
 }
 
+void llama_context::sched_select_dflash(llm_graph_result * res) {
+    if (!ctx_parent || graph_reuse_disable || cparams.pipeline_parallel || cparams.n_seq_max != 1 ||
+            llama_model_dflash_variant(&model) != LLAMA_DFLASH_VARIANT_DFLASH2) {
+        return;
+    }
+
+    // A graph reset or failed allocation invalidates both plans.
+    if (!gf_res_prev_active) {
+        sched_dflash.reset();
+        return;
+    }
+    if (gf_res_prev_active == res) {
+        return;
+    }
+
+    // Injection and drafting use opposite arenas. Finish the active pass before reusing its workspace.
+    ggml_backend_sched_synchronize(sched.get());
+    if (sched_dflash) {
+        gf_res_prev_active = res;
+    } else {
+        gf_res_prev_active = nullptr;
+        sched_dflash.reset(ggml_backend_sched_new_child(sched.get(),
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_dflash.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_dflash.get(), sched_graph_realloc, this);
+    }
+    sched.swap(sched_dflash);
+}
+
 std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
     std::vector<std::pair<ggml_backend_t, size_t>> res;
 
@@ -2226,12 +2256,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = get_gf_res_prev(ubatch);
     auto * gf  = res->get_gf();
 
+    if (model.arch == LLM_ARCH_DFLASH) {
+        sched_select_dflash(res);
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && gf_res_prev_active == res && ggml_backend_sched_can_reuse(sched.get()) && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;

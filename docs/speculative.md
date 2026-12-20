@@ -102,6 +102,8 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+With a single slot and no pipeline parallelism, Fusion keeps separate execution plans for injecting target features and proposing draft tokens. The plans share the draft compute buffers and run in sequence. Fusion rebuilds a plan when its input layout changes or the shared buffers move. Setting `LLAMA_GRAPH_REUSE_DISABLE=1` disables graph reuse for both the draft and the target.
+
 See:
 
 - #27816, #30663
