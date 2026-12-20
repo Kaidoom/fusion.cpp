@@ -16,6 +16,7 @@ extern "C" {
 #define GGML_CPU_SPARSE_MMVQ
 #include "ggml-cpu.h"
 void ggml_sparse_pack_q8(const float * in, void * out, int64_t n);
+void ggml_sparse_pack_q8_tile(const float * in, void * out, int tile);
 ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens);
 #endif
 

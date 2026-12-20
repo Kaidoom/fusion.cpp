@@ -3294,16 +3294,24 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     const struct ggml_tensor * gate = a->src[0];
     const struct ggml_tensor * up = b->src[0];
     const struct ggml_tensor * down = dst->src[0];
+    const bool flash_down = down->type == GGML_TYPE_IQ4_NL || down->type == GGML_TYPE_Q2_0;
+    const bool original = flash_down && (gate->type == GGML_TYPE_IQ3_XXS || gate->type == GGML_TYPE_IQ2_S ||
+                                         gate->type == GGML_TYPE_IQ3_S   || gate->type == GGML_TYPE_IQ4_XS);
 #ifdef GGML_CPU_SPARSE_MMVQ
-    const bool mmvq = ggml_cpu_sparse_mmvq && gate->ne[0] == 2560 && gate->ne[1] == 640 &&
-                      down->ne[0] == 640 && down->ne[1] == 2560;
+    const bool flash = ggml_cpu_sparse_mmvq && gate->ne[0] == 2560 && gate->ne[1] == 640 &&
+                       down->ne[0] == 640 && down->ne[1] == 2560 &&
+                       (original || (gate->type == GGML_TYPE_Q2_0 && flash_down));
+    // These seven Qwen4 layouts also need the packed 32-element scales for the down projection.
+    const bool qwen = ggml_cpu_sparse_mmvq && gate->ne[0] == 2048 && gate->ne[1] == 512 &&
+                      down->ne[0] == 512 && down->ne[1] == 2048 &&
+                      (gate->type == GGML_TYPE_Q2_K || gate->type == GGML_TYPE_Q3_K ||
+                       gate->type == GGML_TYPE_Q4_K || gate->type == GGML_TYPE_IQ4_XS) &&
+                      (down->type == GGML_TYPE_IQ4_XS || (down->type == GGML_TYPE_Q4_K && gate->type != GGML_TYPE_Q2_K));
+    const bool mmvq = flash || qwen;
 #else
     const bool mmvq = false;
 #endif
-    if (gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != down->ne[2] ||
-            (gate->type != GGML_TYPE_IQ3_XXS && gate->type != GGML_TYPE_IQ2_S && gate->type != GGML_TYPE_IQ3_S && gate->type != GGML_TYPE_IQ4_XS &&
-             !(mmvq && gate->type == GGML_TYPE_Q2_0)) ||
-            (down->type != GGML_TYPE_IQ4_NL && down->type != GGML_TYPE_Q2_0) ||
+    if ((!original && !mmvq) || gate->type != up->type || !ggml_are_same_shape(gate, up) || gate->ne[2] != down->ne[2] ||
             gate->ne[1] % 64 || down->ne[1] % 64 || gate->ne[2] < 64 || gate->ne[2] > 512 ||
             gate->ne[0] > 65536 || gate->ne[1] > 65536 || down->ne[1] > 65536 ||
             gate->op != GGML_OP_NONE || up->op != GGML_OP_NONE || down->op != GGML_OP_NONE) {
@@ -3397,6 +3405,12 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
             dot(k, u + j, 0, w1 + j*up->nb[1], 0, q, 0, 1);
         }
         ggml_vec_swiglu_f32(tile, y, g, u);
+#ifdef GGML_CPU_SPARSE_MMVQ
+        if (qwen) {
+            ggml_sparse_pack_q8_tile(y, z + i*mid, job%tiles);
+            continue;
+        }
+#endif
         type_traits_cpu[GGML_TYPE_Q8_0].from_float(y, z + i*mid + (job%tiles)*tile_bytes, tile);
     }
     for (int i = ith; i < used*tokens; i += nth) {

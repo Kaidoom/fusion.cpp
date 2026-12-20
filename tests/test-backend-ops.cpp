@@ -7893,9 +7893,10 @@ struct test_sparse_ffn : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int hidden = tokens == 3 ? 640 : 128;
+        const int hidden = width == 2048 ? 512 : (tokens == 3 ? 640 : 128);
+        const int used = width == 2048 ? 8 : 10;
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
-        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 10, tokens);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
         ggml_set_name(ids, "routes");
         auto * gate = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
         auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, hidden, 64);
@@ -7913,7 +7914,7 @@ struct test_sparse_ffn : public test_case {
         auto * ids = ggml_get_tensor(ctx, "routes");
         std::vector<int32_t> values(ggml_nelements(ids), -1);
         for (size_t i = 0; i < values.size(); ++i) {
-            if (int(i % 10) < routes) {
+            if (int(i % ids->ne[0]) < routes) {
                 values[i] = (i % 5)*13;
             }
         }
@@ -14997,6 +14998,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type gate : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0}) {
             const auto down = gate == GGML_TYPE_Q2_0 || gate == GGML_TYPE_IQ3_XXS ? GGML_TYPE_Q2_0 : GGML_TYPE_IQ4_NL;
             test_cases.emplace_back(new test_sparse_ffn(gate, down, 3, 3, GGML_TYPE_F32, 2560));
+        }
+        for (ggml_type gate : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_sparse_ffn(gate, GGML_TYPE_IQ4_XS, 4, 3, GGML_TYPE_F32, 2048));
+            if (gate != GGML_TYPE_Q2_K) {
+                test_cases.emplace_back(new test_sparse_ffn(gate, GGML_TYPE_Q4_K, 1, 3, GGML_TYPE_F32, 2048));
+            }
         }
     }
 

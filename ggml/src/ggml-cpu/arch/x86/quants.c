@@ -4365,6 +4365,15 @@ void ggml_sparse_pack_q8(const float * in, void * out, int64_t n) {
     }
 }
 
+// A gate/up job owns one 32-element tile of the down projection's input.
+void ggml_sparse_pack_q8_tile(const float * in, void * out, int tile) {
+    block_q8_0 tmp;
+    quantize_row_q8_0(in, &tmp, QK8_0);
+    sparse_q8 * y  = (sparse_q8 *) out + tile / 8;
+    y->d[tile % 8] = tmp.d;
+    memcpy(y->qs + tile % 8 * QK8_0, tmp.qs, QK8_0);
+}
+
 // Reduce four 64-byte inputs to sixteen independent 16-element sums.
 static inline __m512i sparse_groups(__m512i v[4]) {
     const __m512i p = _mm512_setr_epi32(0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29);
@@ -4509,29 +4518,163 @@ static inline void sparse_iq2_s_impl(DOT_PARAMS, bool single) {
     *r = sparse_reduce(a);
 }
 
+// Eight IQ4_XS groups map to eight independent MMVQ lanes.
 static inline void sparse_iq4_xs_impl(DOT_PARAMS, bool single) {
     DOT_UNUSED;
-    const block_iq4_xs * x    = vx;
-    const sparse_q8 *    y    = vy;
-    const __m128i        lut  = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
-    const __m128i        mask = _mm_set1_epi8(15);
-    __m256               a[4] = { 0 };
+    const block_iq4_xs * x       = vx;
+    const sparse_q8 *    y       = vy;
+    const __m512i        lut     = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
+    const __m256i        offsets = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    __m256               a[4]    = { 0 };
     for (int i = 0; i < n / QK_K; ++i) {
-        int sum[8];
-        for (int j = 0; j < 8; ++j) {
-            const __m128i q     = _mm_loadu_si128((const __m128i *) (x[i].qs + 16 * j));
-            const __m256i w     = MM256_SET_M128I(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask)),
-                                                  _mm_shuffle_epi8(lut, _mm_and_si128(q, mask)));
-            const __m256i v     = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32 * j));
-            const int     scale = ((x[i].scales_l[j / 2] >> (j % 2 * 4)) & 15) | ((x[i].scales_h >> (j * 2) & 3) << 4);
-            sum[j] =
-                hsum_i32_8(_mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_abs_epi8(w), _mm256_sign_epi8(v, w))) *
-                (scale - 32);
+        __m512i z[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m512i b = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (x[i].qs + 32 * j)));
+            const __m512i p = _mm512_shuffle_i32x4(b, b, _MM_SHUFFLE(1, 1, 0, 0));
+            const __m512i q = _mm512_mask_blend_epi8(0xffff0000ffff0000ULL, p, _mm512_srli_epi16(p, 4));
+            const __m512i w = _mm512_shuffle_epi8(lut, _mm512_and_si512(q, _mm512_set1_epi8(15)));
+            const __m512i v = _mm512_loadu_si512(y[i].qs + 64 * j);
+            const __m512i u = _mm512_mask_sub_epi8(v, _mm512_movepi8_mask(w), _mm512_setzero_si512(), v);
+            z[j]            = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), u);
         }
-        a[i % 4] = sparse_accumulate(single, sparse_scales(y + i, x[i].d),
-                                     _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *) sum)), a[i % 4]);
+        const __m512i t    = sparse_groups(z);
+        const __m256i sums = _mm512_cvtepi64_epi32(_mm512_add_epi32(t, _mm512_srli_epi64(t, 32)));
+        uint32_t      sc;
+        memcpy(&sc, x[i].scales_l, sizeof(sc));
+        const __m256i lo     = _mm256_srlv_epi32(_mm256_set1_epi32(sc), _mm256_add_epi32(offsets, offsets));
+        const __m256i hi     = _mm256_srlv_epi32(_mm256_set1_epi32(x[i].scales_h), offsets);
+        const __m256i ls     = _mm256_or_si256(_mm256_and_si256(lo, _mm256_set1_epi32(15)),
+                                               _mm256_slli_epi32(_mm256_and_si256(hi, _mm256_set1_epi32(3)), 4));
+        const __m256i scaled = _mm256_mullo_epi32(sums, _mm256_sub_epi32(ls, _mm256_set1_epi32(32)));
+        a[i % 4] = sparse_accumulate(single, sparse_scales(y + i, x[i].d), _mm256_cvtepi32_ps(scaled), a[i % 4]);
     }
     *r = sparse_reduce(a);
+}
+
+static inline __m256i sparse_sum8(__m512i v) {
+    const __m512i pairs = _mm512_add_epi32(v, _mm512_srli_epi64(v, 32));
+    return _mm512_cvtepi64_epi32(pairs);
+}
+
+// Q2_K and Q3_K use eight lanes per block. A lane handles eight weights from each of four groups.
+static inline __m256i sparse_scale16(const uint8_t * scales, int j, bool q3) {
+    int sc[4];
+    for (int i = 0; i < 4; ++i) {
+        const int index = 2 * j + 8 * (i / 2) + i % 2;
+        if (q3) {
+            const int lo = (scales[index % 8] >> (4 * (index / 8))) & 15;
+            const int hi = (scales[8 + index % 4] >> (2 * (index / 4))) & 3;
+            sc[i]        = (lo | (hi << 4)) - 32;
+        } else {
+            sc[i] = scales[index];
+        }
+    }
+    return _mm256_setr_epi32(sc[0], sc[0], sc[1], sc[1], sc[2], sc[2], sc[3], sc[3]);
+}
+
+static inline void sparse_low_k(DOT_PARAMS, bool single, bool q3) {
+    DOT_UNUSED;
+    const sparse_q8 * y    = vy;
+    __m256            a[4] = { 0 };
+    for (int i = 0; i < n / QK_K; ++i) {
+        const block_q2_K * q2b    = q3 ? NULL : (const block_q2_K *) vx + i;
+        const block_q3_K * q3b    = q3 ? (const block_q3_K *) vx + i : NULL;
+        const uint8_t *    scales = q3 ? q3b->scales : q2b->scales;
+        const __m512i      low    = _mm512_loadu_si512(q3 ? q3b->qs : q2b->qs);
+        const __m512i      high =
+            q3 ? _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) q3b->hmask)) : _mm512_setzero_si512();
+        __m256 dsum = _mm256_setzero_ps();
+        __m256 msum = _mm256_setzero_ps();
+        for (int j = 0; j < 4; ++j) {
+            const __m256i v0   = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32 * j));
+            const __m256i v1   = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32 * (j + 4)));
+            const __m512i v    = _mm512_inserti64x4(_mm512_castsi256_si512(v0), v1, 1);
+            const __m512i bits = _mm512_and_si512(_mm512_srli_epi16(low, 2 * j), _mm512_set1_epi8(3));
+            __m512i       w    = bits;
+            if (q3) {
+                const __m512i flags =
+                    _mm512_mask_blend_epi8(0xffffffff00000000ULL, _mm512_set1_epi8(1 << j), _mm512_set1_epi8(16 << j));
+                w = _mm512_mask_add_epi8(w, _mm512_test_epi8_mask(high, flags), w, _mm512_set1_epi8(4));
+            }
+            const __m512i dot   = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, v);
+            const __m512i sum   = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(q3 ? 4 : 1), v);
+            const __m256i sc    = sparse_scale16(scales, j, q3);
+            const __m256i q     = sparse_sum8(q3 ? _mm512_sub_epi32(dot, sum) : dot);
+            const __m256i scale = q3 ? sc : _mm256_and_si256(sc, _mm256_set1_epi32(15));
+            const __m256  d8    = _mm256_set_m128(_mm_set1_ps(GGML_CPU_FP16_TO_FP32(y[i].d[j + 4])),
+                                                  _mm_set1_ps(GGML_CPU_FP16_TO_FP32(y[i].d[j])));
+            dsum                = _mm256_fmadd_ps(d8, _mm256_cvtepi32_ps(_mm256_mullo_epi32(q, scale)), dsum);
+            if (!q3) {
+                const __m256i m = _mm256_mullo_epi32(sparse_sum8(sum), _mm256_srli_epi32(sc, 4));
+                msum            = _mm256_fmadd_ps(d8, _mm256_cvtepi32_ps(m), msum);
+            }
+        }
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(q3 ? q3b->d : q2b->d));
+        if (q3) {
+            a[i % 4] = sparse_accumulate(single, d, dsum, a[i % 4]);
+        } else {
+            const __m256 m = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(q2b->dmin));
+            a[i % 4]       = _mm256_add_ps(a[i % 4], _mm256_fmsub_ps(d, dsum, _mm256_mul_ps(m, msum)));
+        }
+    }
+    *r = sparse_reduce(a);
+}
+
+static void sparse_q2_k_impl(DOT_PARAMS, bool single) {
+    sparse_low_k(n, r, bs, vx, bx, vy, by, nrc, single, false);
+}
+
+static void sparse_q3_k_impl(DOT_PARAMS, bool single) {
+    sparse_low_k(n, r, bs, vx, bx, vy, by, nrc, single, true);
+}
+
+// Combine the two 4-byte products a CUDA lane reads, separated by 16 elements.
+static inline __m512i sparse_pair16(__m512i a, __m512i b) {
+    return _mm512_add_epi32(_mm512_shuffle_i32x4(a, b, _MM_SHUFFLE(2, 0, 2, 0)),
+                            _mm512_shuffle_i32x4(a, b, _MM_SHUFFLE(3, 1, 3, 1)));
+}
+
+// Each Q4_K block contributes 16 lanes. Apply the scale and minimum after the two nibble planes are accumulated.
+static void sparse_q4_k(DOT_PARAMS) {
+    DOT_UNUSED;
+    const block_q4_K * x      = vx;
+    const sparse_q8 *  y      = vy;
+    __m512             acc[2] = { 0 };
+    for (int i = 0; i < n / QK_K; ++i) {
+        uint32_t s[3];
+        memcpy(s, x[i].scales, sizeof(s));
+        const uint32_t sc[2] = { s[0] & 0x3f3f3f3f, (s[2] & 0x0f0f0f0f) | ((s[0] >> 2) & 0x30303030) };
+        const uint32_t mn[2] = { s[1] & 0x3f3f3f3f, ((s[2] >> 4) & 0x0f0f0f0f) | ((s[1] >> 2) & 0x30303030) };
+        const __m256   d8    = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) y[i].d));
+        __m512         ds = _mm512_setzero_ps(), ms = _mm512_setzero_ps();
+        for (int j = 0; j < 2; ++j) {
+            __m512i dot[2], sum[2];
+            for (int k = 0; k < 2; ++k) {
+                const __m512i  w = _mm512_and_si512(_mm512_srli_epi16(_mm512_loadu_si512(x[i].qs + 64 * k), 4 * j),
+                                                    _mm512_set1_epi8(15));
+                const int8_t * p = y[i].qs + 128 * k + 32 * j;
+                const __m512i  v = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) p)),
+                                                      _mm256_loadu_si256((const __m256i *) (p + 64)), 1);
+                dot[k]           = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, v);
+                sum[k]           = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(1), v);
+            }
+            const __m512i idx = _mm512_add_epi32(_mm512_set1_epi32(j),
+                                                 _mm512_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6));
+            const __m512  mul = _mm512_permutexvar_ps(idx, _mm512_castps256_ps512(d8));
+            const __m512i scale =
+                _mm512_permutexvar_epi32(idx, _mm512_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) sc)));
+            const __m512i minval =
+                _mm512_permutexvar_epi32(idx, _mm512_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) mn)));
+            ds = _mm512_fmadd_ps(mul, _mm512_cvtepi32_ps(_mm512_mullo_epi32(scale, sparse_pair16(dot[0], dot[1]))), ds);
+            ms =
+                _mm512_fmadd_ps(mul, _mm512_cvtepi32_ps(_mm512_mullo_epi32(minval, sparse_pair16(sum[0], sum[1]))), ms);
+        }
+        const __m512 d = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
+        const __m512 m = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].dmin));
+        acc[i % 2]     = _mm512_add_ps(acc[i % 2], _mm512_fmsub_ps(d, ds, _mm512_mul_ps(m, ms)));
+    }
+    const __m512 t = _mm512_add_ps(acc[0], acc[1]);
+    *r             = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(t), _mm512_extractf32x8_ps(t, 1)));
 }
 
 static inline void sparse_q2_0_impl(DOT_PARAMS, bool single) {
@@ -4604,6 +4747,8 @@ SPARSE_VARIANTS(sparse_iq3_xxs)
 SPARSE_VARIANTS(sparse_iq4_xs)
 SPARSE_VARIANTS(sparse_iq4_nl)
 SPARSE_VARIANTS(sparse_q2_0)
+SPARSE_VARIANTS(sparse_q2_k)
+SPARSE_VARIANTS(sparse_q3_k)
 #    undef SPARSE_VARIANTS
 
 ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
@@ -4620,6 +4765,12 @@ ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
             return tokens == 1 ? sparse_q2_0_one : sparse_q2_0_many;
         case GGML_TYPE_IQ4_NL:
             return tokens == 1 ? sparse_iq4_nl_one : sparse_iq4_nl_many;
+        case GGML_TYPE_Q2_K:
+            return tokens == 1 ? sparse_q2_k_one : sparse_q2_k_many;
+        case GGML_TYPE_Q3_K:
+            return tokens == 1 ? sparse_q3_k_one : sparse_q3_k_many;
+        case GGML_TYPE_Q4_K:
+            return sparse_q4_k;
         default:
             GGML_ABORT("unsupported sparse MMVQ type");
     }
