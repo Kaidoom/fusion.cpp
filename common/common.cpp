@@ -1593,11 +1593,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
     cparams_dft.n_rs_seq = 0;
 
+    const bool dflash2 = has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
     const common_fit_extra_model extra = {
         /*.paths_model  =*/ params_dft.model.get_paths(),
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.dflash2      =*/ dflash2,
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
