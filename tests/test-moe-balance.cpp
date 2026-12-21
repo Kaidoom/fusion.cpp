@@ -135,7 +135,20 @@ static bool test_cost() {
            policy.owed == before;
 }
 
-static bool test_quota(int used, int experts, std::size_t bytes) {
+static bool test_nano_cost() {
+    const std::vector<int32_t> misses = { 0, 1, 2, 3, 4, 5 };
+    const std::vector<uint32_t> once(6, 1);
+    const std::vector<uint32_t> twice(6, 2);
+    auto choose = [&](const std::vector<uint32_t> & freq, int kib, int tokens, bool nano) {
+        return llama_moe_balance{}.choose(misses, freq, kib*1024, tokens, 10, 4, nano);
+    };
+    return choose(once, 3264, 2, true) == 6 && choose(twice, 3264, 2, true) < 6 &&
+           choose(once, 3264, 2, false) < 6 &&
+           choose(once, 3264, 3, true) == choose(once, 3264, 3, false) &&
+           choose(once, 2048, 2, true) == choose(once, 2048, 2, false);
+}
+
+static bool test_quota(int used, int experts, std::size_t bytes, bool nano = false) {
     std::mt19937 rng(324987);
     for (int pct : { 1, 20, 50, 80, 95, 99 }) {
         llama_moe_balance policy;
@@ -155,7 +168,7 @@ static bool test_quota(int used, int experts, std::size_t bytes) {
             }
             const int count = (int) misses.size();
             const int quota = (total + count)*pct/100 - total*pct/100;
-            const int actual = policy.choose(misses, frequency, bytes, tokens, used, quota);
+            const int actual = policy.choose(misses, frequency, bytes, tokens, used, quota, nano);
             total += count;
             host += actual;
             if (actual < 0 || actual > count || policy.owed != total*pct/100 - host ||
@@ -227,6 +240,7 @@ static bool test_layer_budget() {
 
 int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
+            !test_nano_cost() || !test_quota(10, 512, 3264*1024, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");

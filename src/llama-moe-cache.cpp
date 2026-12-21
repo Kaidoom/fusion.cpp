@@ -1100,6 +1100,7 @@ struct llama_moe_cache::impl {
     bool reported_overlap = false;
 
     bool balance = false;
+    bool nano_early = false;
     size_t balanced = 0;
     size_t to_cpu = 0;
     size_t to_gpu = 0;
@@ -1276,7 +1277,8 @@ struct llama_moe_cache::impl {
                     return g.unscaled() && llama_moe_nano_layout(g.ref);
                 });
         // Keep the fixed-share policy for Qwen4 and Nano unless explicitly enabled.
-        const bool enabled = adaptive ? atoi(adaptive) == 1 : flash;
+        const bool nano_cost = nano && adaptive && atoi(adaptive) == 2;
+        const bool enabled = adaptive ? atoi(adaptive) == 1 || nano_cost : flash;
         const bool supported = (model.arch == LLM_ARCH_QWEN4EXP && (flash || qwen4)) || nano;
         balance = cpu_share > 0.0f && cpu_share < 1.0f && supported && enabled && devices.size() == 1 &&
                   reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
@@ -1292,6 +1294,9 @@ struct llama_moe_cache::impl {
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             upload_moe = (upload_moe_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_async");
             overlap_tokens = nano ? 2 : (qwen4 ? 4 : 3);
+            const char * shared = getenv("LLAMA_MOE_SHARED");
+            const char * sparse = getenv("GGML_CPU_SPARSE_FFN");
+            nano_early = nano_cost && nano_overlap && upload_moe && shared && atoi(shared) == 2 && sparse && atoi(sparse) == 2;
         }
 
         // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
@@ -2169,7 +2174,8 @@ struct llama_moe_cache::impl {
             if (!balance || share_q == 0 || n_miss == 0 || n_tokens < 2 || n_tokens > llama_moe_balance::max_tokens || n_used != n_expert_used) {
                 return quota;
             }
-            const size_t host = g.policy.choose(g.lru.misses, g.lru.frequency, l.expert_bytes, (int) n_tokens, n_used, (int) quota);
+            const size_t host = g.policy.choose(g.lru.misses, g.lru.frequency, l.expert_bytes, (int) n_tokens, n_used, (int) quota,
+                    nano_early && src == l.dual_map);
             if (report) {
                 ++balanced;
                 to_cpu += host > quota ? host - quota : 0;

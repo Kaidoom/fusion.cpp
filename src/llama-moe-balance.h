@@ -81,7 +81,7 @@ struct llama_moe_balance {
     // The cache sends the most frequently selected misses to the device first.
     // An upload serves all of an expert's rows, but the CPU computes each row.
     int choose(const std::vector<int32_t> & misses, const std::vector<uint32_t> & frequency,
-               std::size_t bytes, int tokens, int used, int quota) {
+               std::size_t bytes, int tokens, int used, int quota, bool nano_early = false) {
         const int count = (int) misses.size();
         if (count == 0 || tokens < 2 || tokens > max_tokens) {
             return quota;
@@ -104,12 +104,23 @@ struct llama_moe_balance {
         int best = 0;
         int host = 0;
         int rows = 0;
-        float cost = device + upload*count;
+        const auto elapsed_us = [&](int host, int rows) {
+            const int copies = count - host;
+            if (nano_early && tokens == 2 && used == 10 && bytes == 3264*1024) {
+                // Nano MXFP4 on Zen 5 and Ada. Uploads contend for host bandwidth. Repeated rows reuse weights.
+                const int cpu = 48*rows - 14*(rows - host) + 42*copies;
+                // Attention and cached work hide the first transfers. Give newly cached experts a small reuse credit.
+                const int gpu = std::max(copies ? 305 : 285, 12 + 131*copies);
+                return (float) (std::max(cpu, gpu) - 5*copies);
+            }
+            return std::max(cpu_row*rows, device + upload*copies);
+        };
+        float cost = elapsed_us(0, 0);
         for (int n = 1; n <= tokens; ++n) {
             for (int j = 0; j < hist[n]; ++j) {
                 ++host;
                 rows += n;
-                const float elapsed = std::max(cpu_row*rows, device + upload*(count - host));
+                const float elapsed = elapsed_us(host, rows);
                 if (elapsed < cost) {
                     best = host;
                     cost = elapsed;
