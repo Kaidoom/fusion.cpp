@@ -3959,6 +3959,8 @@ struct test_softcap : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     float softcap;
+    const bool relu_sqr;
+    const bool reuse_cap;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3968,13 +3970,13 @@ struct test_softcap : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, softcap);
+        return VARS_TO_STR5(type, ne, softcap, relu_sqr, reuse_cap);
     }
 
     test_softcap(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 10, 10, 10},
-            float softcap = 30.0f)
-        : type(type), ne(ne), softcap(softcap) {}
+            float softcap = 30.0f, bool relu_sqr = false, bool reuse_cap = false)
+        : type(type), ne(ne), softcap(softcap), relu_sqr(relu_sqr), reuse_cap(reuse_cap) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -3983,6 +3985,10 @@ struct test_softcap : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * out = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f / softcap)), softcap);
+        if (relu_sqr) {
+            auto * sqr = ggml_sqr(ctx, ggml_relu(ctx, out));
+            out = reuse_cap ? ggml_add(ctx, sqr, out) : sqr;
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -14523,6 +14529,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1)); // view test, inplace
     test_cases.emplace_back(new test_scale(GGML_TYPE_F16, {10, 10, 10, 10}, 2.0f, 1.0f, false, 1)); // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 2, 1}, 16.0f, true));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {127, 3, 1, 1}, 12.0f, true));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {128, 2, 1, 1}, 16.0f, true, true));
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());
 

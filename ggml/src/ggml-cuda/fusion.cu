@@ -2634,8 +2634,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
-        ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
-        return 2;
+        ggml_tensor * cap = cgraph->nodes[i + 2];
+        ggml_tensor * sqr = nullptr;
+        if (ggml_can_fuse(cgraph, i + 2, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_RELU &&
+                cgraph->nodes[i + 1]->type == GGML_TYPE_F32 && cap->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i + 3]->type == GGML_TYPE_F32 && cgraph->nodes[i + 4]->type == GGML_TYPE_F32) {
+            ggml_tensor * dst = cgraph->nodes[i + 4];
+            const ggml_tensor * x = node->src[0];
+            if (ggml_is_contiguous(dst) && (x->data == dst->data || !ggml_cuda_tensors_overlap(x, dst))) {
+                sqr = dst;
+            }
+        }
+        ggml_cuda_op_softcap(*cuda_ctx, cap, node, sqr);
+        return sqr ? 4 : 2;
     }
 
     return 0;
