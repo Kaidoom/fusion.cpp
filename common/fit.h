@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -112,3 +113,17 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level,
        const common_fit_extra_model * dflash = nullptr);
+
+// Allow for CUDA graphs, temporary allocations and changes in desktop usage after measuring the contexts.
+constexpr size_t common_mtp_cache_guard = 288u*1024*1024;
+
+inline size_t common_mtp_cache_size(size_t base, size_t shared, size_t free, size_t reserved, size_t experts) {
+    if (!base || !free || base > experts) {
+        return base;
+    }
+    const size_t limit = base + std::min(shared, experts - base);
+    if (free <= reserved || free - reserved <= common_mtp_cache_guard) {
+        return 0;
+    }
+    return std::min(limit, free - reserved - common_mtp_cache_guard);
+}

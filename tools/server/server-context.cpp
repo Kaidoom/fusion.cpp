@@ -1357,7 +1357,15 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        common_mtp_preload preloaded_mtp;
+        preloaded_mtp.progress      = load_progress_callback;
+        preloaded_mtp.progress_data = &load_progress_spec;
+        llama_init = common_init_from_params(params_base, false, &preloaded_mtp);
+        if (preloaded_mtp.model) {
+            // Recheck sharing and free VRAM on wake. The previous cache size may no longer fit.
+            params_base.moe_cache_fit  = true;
+            params_base.moe_cache_size = 0;
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1394,8 +1402,10 @@ private:
 
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
-            load_progress_callback(0.0f, &load_progress_spec);
-            load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
+            if (!preloaded_mtp.model) {
+                load_progress_callback(0.0f, &load_progress_spec);
+                load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
+            }
 
             {
                 common_params params_dft = common_base_params_to_speculative(params_base);
@@ -1404,7 +1414,7 @@ private:
                 params_dft.load_progress_callback           = load_progress_callback;
                 params_dft.load_progress_callback_user_data = &load_progress_spec;
 
-                spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
+                spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt, std::move(preloaded_mtp.model));
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
 

@@ -29,6 +29,7 @@ int main(int argc, char ** argv) {
         auto * draft = llama_model_load_mtp_from_file(argv[1], mp, target);
         GGML_ASSERT(draft && draft->output && draft->tok_embd);
         GGML_ASSERT(draft->output != target->output && draft->tok_embd != target->tok_embd);
+        GGML_ASSERT(llama_model_shared_output_bytes(target, draft, ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) == 0);
         GGML_ASSERT((draft->output->data == target->output->data) == share_output);
         GGML_ASSERT((draft->tok_embd->data == target->tok_embd->data) == share_input);
         if (mp.load_mode == LLAMA_LOAD_MODE_NONE && !mp.check_tensors) {

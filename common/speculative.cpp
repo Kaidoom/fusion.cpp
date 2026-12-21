@@ -3303,7 +3303,8 @@ struct common_speculative_init_result::impl {
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
-    llama_context * ctx_tgt) :
+    llama_context * ctx_tgt,
+    llama_model_ptr preloaded) :
     pimpl(new impl{}) {
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp = std::find(params.speculative.types.begin(),
@@ -3328,20 +3329,22 @@ common_speculative_init_result::common_speculative_init_result(
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
-        LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
-
-        const auto paths = params.speculative.draft.mparams.get_paths();
-        const char * share = std::getenv("LLAMA_MTP_SHARE");
-        const bool share_mtp = spec_mtp && paths.size() == 1 && share && std::strcmp(share, "1") == 0;
-        llama_model * model_dft = share_mtp
-            ? llama_model_load_mtp_from_file(paths.front().c_str(), mparams, model_tgt)
-            : common_model_load(paths, mparams);
+        if (!preloaded) {
+            LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+            const auto paths = params.speculative.draft.mparams.get_paths();
+            const char * share = std::getenv("LLAMA_MTP_SHARE");
+            const bool share_mtp = spec_mtp && paths.size() == 1 && share && std::strcmp(share, "1") == 0;
+            preloaded.reset(share_mtp
+                ? llama_model_load_mtp_from_file(paths.front().c_str(), mparams, model_tgt)
+                : common_model_load(paths, mparams));
+        }
+        llama_model * model_dft = preloaded.get();
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
             return;
         }
 
-        pimpl->model.reset(model_dft);
+        pimpl->model = std::move(preloaded);
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
@@ -3375,8 +3378,8 @@ llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
 }
 
-common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
-    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt, llama_model_ptr preloaded) {
+    return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt, std::move(preloaded));
 }
 
 common_speculative_output_limits common_speculative_get_output_limits(

@@ -1036,9 +1036,16 @@ struct common_gguf_info {
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
 
+// The server takes this model when it initializes the draft context.
+struct common_mtp_preload {
+    llama_model_ptr model;
+    llama_progress_callback progress = nullptr;
+    void * progress_data = nullptr;
+};
+
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
-    common_init_result(common_params & params, bool model_only = false);
+    common_init_result(common_params & params, bool model_only = false, common_mtp_preload * preload_mtp = nullptr);
     ~common_init_result();
 
     llama_model * model();
@@ -1056,7 +1063,8 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+// The server can take the draft loaded during cache fitting. Free it before the target.
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false, common_mtp_preload * preload_mtp = nullptr);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

@@ -4253,6 +4253,16 @@ size_t llama_model_lazy_size(const struct llama_model * model) {
     return model->lazy_size();
 }
 
+size_t llama_model_shared_output_bytes(const llama_model * target, const llama_model * draft, ggml_backend_dev_t device) {
+    const auto * t = target->output;
+    const auto * d = draft->output;
+    if (!t || !d || !t->data || !t->buffer || t->data != d->data || t->buffer != d->buffer || t == d) {
+        return 0;
+    }
+    const auto buft = ggml_backend_buffer_get_type(t->buffer);
+    return !ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == device ? ggml_nbytes(t) : 0;
+}
+
 int32_t llama_model_n_devices(const struct llama_model * model) {
     return (int32_t)model->devices.size();
 }

@@ -1239,7 +1239,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
-void common_moe_cache_fit(common_params & params) {
+static void common_log_moe_cache_fit(const common_params & params, size_t size, bool placement_user) {
+    LOG_INF("common_moe_cache_fit: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d\n", placement_user ? "" : "-cmoe ",
+        size/(1024*1024), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
+        params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch);
+}
+
+struct common_mtp_fit {
+    ggml_backend_dev_t device = nullptr;
+    size_t reserved = 0;
+    size_t experts  = 0;
+    bool placement_user = false;
+};
+
+static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     if (!params.moe_cache_fit) {
         return;
     }
@@ -1540,6 +1553,14 @@ void common_moe_cache_fit(common_params & params) {
             }
             used_cache = cache > 0;
             ok         = used_cache && scale == 1.0;
+            if (ok && mtp && has_draft && spec_mtp && cuda && !igpu && mc.devs.size() == 1 && !params.fit_params &&
+                    params.load_mode == LLAMA_LOAD_MODE_NONE && !params.check_tensors) {
+                const auto & d = mc.mem.front();
+                mtp->device   = mc.devs.front();
+                mtp->reserved = m.mem.front().context + std::max(m.mem.front().compute, d.compute) + margin(0);
+                mtp->experts  = host_experts;
+                mtp->placement_user = placement_user;
+            }
             if (!ok) {
                 size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
             }
@@ -1566,9 +1587,13 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --load-mode            : %s\n", __func__, line_load.c_str());
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d\n", __func__, placement_user ? "" : "-cmoe ",
-        (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
-        params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch);
+    if (!mtp || !mtp->device) {
+        common_log_moe_cache_fit(params, params.moe_cache_size, placement_user);
+    }
+}
+
+void common_moe_cache_fit(common_params & params) {
+    common_moe_cache_fit(params, nullptr);
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
@@ -1612,9 +1637,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
-common_init_result::common_init_result(common_params & params, bool model_only) :
+common_init_result::common_init_result(common_params & params, bool model_only, common_mtp_preload * preload_mtp) :
     pimpl(new impl{}) {
-    common_moe_cache_fit(params);
+    common_mtp_fit mtp;
+    const char * share = std::getenv("LLAMA_MTP_SHARE");
+    const bool fit_mtp = !model_only && preload_mtp && share && strcmp(share, "1") == 0;
+    common_moe_cache_fit(params, fit_mtp ? &mtp : nullptr);
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -1730,6 +1758,39 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    char arch[32] = {};
+    // Load the draft before allocating the cache. The device reports free space after both models are resident.
+    if (mtp.device && preload_mtp &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 && strcmp(arch, "nemochonk") == 0 &&
+            params.speculative.draft.mparams.get_paths().size() == 1) {
+        auto draft = common_base_params_to_speculative(params);
+        auto mp = common_model_params_to_llama(draft);
+        mp.progress_callback           = preload_mtp->progress;
+        mp.progress_callback_user_data = preload_mtp->progress_data;
+        const auto paths = draft.model.get_paths();
+        preload_mtp->model.reset(llama_model_load_mtp_from_file(paths.front().c_str(), mp, model));
+        if (!preload_mtp->model) {
+            COM_ERR("failed to load MTP model '%s'\n", draft.model.path.c_str());
+            return;
+        }
+
+        const size_t shared = llama_model_shared_output_bytes(model, preload_mtp->model.get(), mtp.device);
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(mtp.device, &free, &total);
+        const size_t base = cparams.moe_cache_size;
+        constexpr size_t MiB = 1024*1024;
+        const size_t fitted = common_mtp_cache_size(base, shared, free, mtp.reserved, mtp.experts);
+        if (fitted != base) {
+            cparams.moe_cache_size = fitted/MiB*MiB;
+        }
+        LOG_INF("%s: Nano MTP cache %zu -> %zu MiB (%zu shared on device, %zu free, %zu reserved, %zu guard)\n",
+                __func__, base/MiB, cparams.moe_cache_size/MiB, shared/MiB, free/MiB, mtp.reserved/MiB, common_mtp_cache_guard/MiB);
+    }
+
+    if (mtp.device) {
+        common_log_moe_cache_fit(params, cparams.moe_cache_size, mtp.placement_user);
+    }
+
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
@@ -1776,8 +1837,8 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
-    common_init_result_ptr res(new common_init_result(params, model_only));
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only, common_mtp_preload * preload_mtp) {
+    common_init_result_ptr res(new common_init_result(params, model_only, preload_mtp));
 
     llama_model * model = res->model();
     if (model == NULL) {

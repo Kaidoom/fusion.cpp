@@ -299,6 +299,8 @@ set_tests_properties(test-llama-context PROPERTIES
 )
 
 llama_build(test-fusion.cpp)
+llama_build_and_test(test-mtp-fit.cpp LABEL behavior)
+target_include_directories(test-mtp-fit PRIVATE ${PROJECT_SOURCE_DIR}/common)
 llama_build(test-mtp-share.cpp LINK llama)
 target_include_directories(test-mtp-share PRIVATE ${PROJECT_SOURCE_DIR}/src)
 

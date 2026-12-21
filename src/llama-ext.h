@@ -43,6 +43,7 @@ enum llama_layer_input : uint8_t {
 
 // The target must outlive the MTP model and its context. The draft can borrow read-only weight storage.
 LLAMA_API llama_model * llama_model_load_mtp_from_file(const char * path, llama_model_params params, const llama_model * target);
+LLAMA_API size_t llama_model_shared_output_bytes(const llama_model * target, const llama_model * draft, ggml_backend_dev_t device);
 
 // Fallback for DFlash2 checkpoints that predate declared capture sources.
 LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target);
