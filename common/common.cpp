@@ -1240,7 +1240,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 }
 
 static void common_log_moe_cache_fit(const common_params & params, size_t size, bool placement_user) {
-    LOG_INF("common_moe_cache_fit: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d\n", placement_user ? "" : "-cmoe ",
+    LOG_INF("common_moe_cache_fit: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.6g -lm %s -t %d -tb %d -ub %d\n", placement_user ? "" : "-cmoe ",
         size/(1024*1024), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch);
 }
@@ -1501,7 +1501,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     // so the share falls as the cache holds more of the experts, and with most of them cached a share only costs
     const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_experts);
     const double  cached     = std::min((double) size_first/(double) host_experts, 1.0);
-    std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
+    std::string line_share = string_format("%.6g, kept as given", (double) params.moe_cache_cpu_share);
     if (!keep.cpu_share) {
         std::string why;
         if (!cuda) {
@@ -1524,7 +1524,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
             params.moe_cache_cpu_share = 0.9f;
             why = string_format("pageable host experts, their uploads are slow, the cache holds %.0f%% of them", 100.0*cached);
         }
-        line_share = string_format("%.2f (%s)", (double) params.moe_cache_cpu_share, why.c_str());
+        line_share = string_format("%.6g (%s)", (double) params.moe_cache_cpu_share, why.c_str());
     }
 
     // cache size: what the devices have left, checked with the cache in place
