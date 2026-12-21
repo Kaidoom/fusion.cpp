@@ -220,8 +220,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
     auto * inp = build_inp_mem_hybrid();
-    auto * ids = build_inp_out_ids();
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+    if (draft && !x) {
+        return;
+    }
+    auto * ids = build_inp_out_ids();
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
@@ -326,7 +329,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
-    auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
+    auto * attn = build_mqa(inp, cur, il);
+
+    // MTP catch-up needs only the indexer and KV writes already added by build_mqa.
+    if (n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings && !cparams.training && !cparams.cb_eval) {
+        return nullptr;
+    }
+    auto * residual = ggml_add(ctx0, x, attn);
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
     cur = ggml_add(ctx0, residual, build_moe(routed, il, [cur]() { return cur; }));
