@@ -309,6 +309,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    auto build_shared = [&]() {
+        return build_ffn(x,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    };
+    const char * overlap = moe_cache && x->ne[1] <= 2 ? getenv("LLAMA_MOE_SHARED") : nullptr;
+    auto * shared = overlap && atoi(overlap) == 1 ? build_shared() : nullptr;
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -319,15 +329,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, 1e-5f, shared);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    return ggml_add(ctx0, shared ? shared : build_shared(), build_lora_mm(l.ffn_latent_up, latent));
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
