@@ -2418,7 +2418,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps,
-         ggml_tensor * shared_expert) const {
+         ggml_tensor * shared_expert,
+        const llm_graph_build_shared_fn & build_shared) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2439,7 +2440,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         selected_experts_in,
         post_exp_norm,
         post_exp_norm_eps,
-        shared_expert
+        shared_expert,
+        build_shared
     );
 }
 
@@ -2467,7 +2469,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps,
-         ggml_tensor * shared_expert) const {
+         ggml_tensor * shared_expert,
+        const llm_graph_build_shared_fn & build_shared) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2637,8 +2640,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     // Queue the independent shared expert in the device split that overlaps host misses.
-    if (shared_expert && cache.cpu_ids) {
-        ggml_build_forward_expand(gf, shared_expert);
+    if (cache.cpu_ids) {
+        if (build_shared) {
+            GGML_ASSERT(!shared_expert);
+            shared_expert = build_shared();
+        }
+        if (shared_expert) {
+            ggml_build_forward_expand(gf, shared_expert);
+        }
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);

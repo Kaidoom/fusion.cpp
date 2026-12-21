@@ -1130,6 +1130,9 @@ using llm_graph_result_ptr = std::unique_ptr<llm_graph_result>;
 // used in build_rs to properly order writes and avoid unnecessary copies
 using llm_graph_get_rows_fn = std::function<ggml_tensor * (ggml_context *, ggml_tensor * states, ggml_tensor * ids)>;
 
+// Called synchronously when the expert cache supplies CPU routes.
+using llm_graph_build_shared_fn = std::function<ggml_tensor *()>;
+
 struct llm_graph_qkv {
     ggml_tensor * q; // [n_embd_head, n_head,    n_tokens]
     ggml_tensor * k; // [n_embd_head, n_head_kv, n_tokens]
@@ -1325,7 +1328,8 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f,
-             ggml_tensor * shared_expert = nullptr) const;
+             ggml_tensor * shared_expert = nullptr,
+        const llm_graph_build_shared_fn & build_shared = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1351,7 +1355,8 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f,
-             ggml_tensor * shared_expert = nullptr) const;
+             ggml_tensor * shared_expert = nullptr,
+        const llm_graph_build_shared_fn & build_shared = {}) const;
 
     //
     // inputs
