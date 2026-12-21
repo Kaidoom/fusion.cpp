@@ -60,10 +60,11 @@ public:
 
     // the experts of w in the cache, nullptr if w is not cached
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
-    ggml_tensor * get_experts(const ggml_tensor * w) const;
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+    std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
 
     // the device whose compute buffer holds the experts of w, nullptr if w is not borrowed
-    ggml_backend_t get_borrow_backend(const ggml_tensor * w) const;
+    ggml_backend_t get_borrow_backend(const ggml_tensor * w, int32_t il) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -77,7 +78,7 @@ public:
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_sched_t sched, ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
@@ -94,6 +95,10 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
+    // Set LLAMA_MOE_CACHE_WARMUP=1 to enable it.
+    void warmup();
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them

@@ -32,8 +32,21 @@ LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
 
 LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
+// TODO: remove this soon when mtmd moves into libllama
+// copy n_tokens rows from a contiguous F32 tensor [n_embd, n_rows], starting at offset
+// src must be ready to read and can be freed on return. Set positions separately
+// returns the first batch index, a llama_batch_ext_add() error code or -4 (allocation failed)
+LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
+        llama_batch_ext * batch,
+        llama_seq_id seq_id,
+        const ggml_tensor * src,
+        int32_t offset,
+        int32_t n_tokens);
+
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+
+LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
 enum llama_layer_input : uint8_t {
     LLAMA_LAYER_INPUT_NONE,
@@ -95,6 +108,10 @@ LLAMA_API llama_model * llama_quant_model_from_metadata(const llama_quant_model_
 LLAMA_API bool llama_quant_tensor_allows_quantization(
         const quantize_state_impl * qs,
         const ggml_tensor * tensor);
+
+// The type that target_bpw_type() uses for this tensor
+// It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
+LLAMA_API ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type);
 
 // Compute quantization type assignments for a list of tensors.
 // All tensors should be quantizable (use llama_quant_tensor_allows_quantization to filter).
@@ -178,6 +195,10 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
@@ -217,6 +238,9 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
+
 //
 // model/context data extraction
 //
@@ -230,6 +254,11 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // same as above, but only the rows of the given tokens, in order (n_tokens * n_embd elements)
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
+
+// weights of the loaded model with this name, writing to them changes the model
+// can be more than one, e.g. tied embeddings loaded in 2 buffers
+// It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
+LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
 
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
