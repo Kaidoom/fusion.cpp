@@ -5,6 +5,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -314,7 +315,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params, const llama_model * mtp_target) {
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
@@ -365,6 +366,15 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {0, model_ptr.release()};
         }
 
+        if (mtp_target && mtp_target->arch == LLM_ARCH_NEMOCHONK && model->arch == LLM_ARCH_NEMOCHONK &&
+                params.load_mtp && !params.no_alloc && !params.check_tensors && params.load_mode == LLAMA_LOAD_MODE_NONE &&
+                ml.files.size() == 1 && model->hparams.n_layer_nextn == 1) {
+            const auto tn = LLM_TN(model->arch);
+            if (!ml.get_weight(tn(LLM_TENSOR_ATTN_NORM, "weight", 0).str().c_str())) {
+                ml.mtp_target = mtp_target;
+            }
+        }
+
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
         }
@@ -383,7 +393,8 @@ static struct llama_model * llama_model_load_from_file_impl(
         const std::string & path_model,
         std::vector<std::string> & splits,
         FILE * file,
-        struct llama_model_params params) {
+        struct llama_model_params params,
+        const llama_model * mtp_target = nullptr) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -425,7 +436,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params);
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params, mtp_target);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -461,6 +472,11 @@ struct llama_model * llama_model_load_from_file(
         struct llama_model_params params) {
     std::vector<std::string> splits = {};
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, /*file*/ nullptr, params);
+}
+
+llama_model * llama_model_load_mtp_from_file(const char * path, llama_model_params params, const llama_model * target) {
+    std::vector<std::string> splits;
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path, splits, nullptr, params, target);
 }
 
 struct llama_model * llama_model_load_from_splits(

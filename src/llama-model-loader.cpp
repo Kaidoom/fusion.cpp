@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-model.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -1212,6 +1213,41 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// Compare the file with the resident weights. A matching tensor name and quantization are not sufficient.
+static bool mtp_weight_matches(llama_model_loader & ml, const ggml_tensor * src, const ggml_tensor * meta, ggml_backend_buffer_type_t buft) {
+    if (!src || !src->buffer || !src->data || src->view_src || src->extra || src->type != meta->type ||
+            !ggml_are_same_shape(src, meta) || !ggml_are_same_stride(src, meta) || !ggml_is_contiguous(src) ||
+            ggml_backend_buffer_get_type(src->buffer) != buft ||
+            ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    const auto dev = ggml_backend_buft_get_device(buft);
+    if (!ggml_backend_buft_is_host(buft) && (!dev || ggml_backend_dev_buffer_type(dev) != buft ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0)) {
+        return false;
+    }
+
+    const auto & weight = ml.require_weight(ggml_get_name(meta));
+    auto & file = ml.files.at(weight.idx);
+    file->seek(weight.offs, SEEK_SET);
+    const size_t size = ggml_nbytes(src);
+    if (size == 0) {
+        return false;
+    }
+    const size_t chunk = std::min(size, 4*MiB);
+    std::vector<uint8_t> disk(chunk), resident(chunk);
+    for (size_t off = 0; off < size;) {
+        const size_t n = std::min(chunk, size - off);
+        file->read_raw(disk.data(), n);
+        ggml_backend_tensor_get(src, resident.data(), off, n);
+        if (memcmp(disk.data(), resident.data(), n) != 0) {
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1523,6 +1559,30 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
+    }
+
+    if (mtp_target && flags == 0 && t_meta.type == GGML_TYPE_Q8_0 &&
+            (tn.tensor == LLM_TENSOR_OUTPUT || tn.tensor == LLM_TENSOR_TOKEN_EMBD) &&
+            tn.suffix && strcmp(tn.suffix, "weight") == 0) {
+        const char * name = ggml_get_name(&t_meta);
+        const ggml_tensor * src = mtp_target->get_tensor(name);
+        if (mtp_weight_matches(*this, src, &t_meta, buft)) {
+            if (!mtp_ctx) {
+                mtp_ctx.reset(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+                if (!mtp_ctx) {
+                    throw std::runtime_error("failed to allocate MTP tensor metadata");
+                }
+            }
+            ggml_tensor * t = ggml_dup_tensor(mtp_ctx.get(), &t_meta);
+            ggml_set_name(t, name);
+            t->buffer = src->buffer;
+            t->data   = src->data;
+            size_data -= ggml_nbytes(t);
+            n_created++;
+            LLAMA_LOG_INFO("%s: sharing verified MTP %s on %s (%.2f MiB)\n", __func__, name, ggml_backend_buft_name(buft), ggml_nbytes(t) / (double) MiB);
+            return t;
+        }
+        LLAMA_LOG_INFO("%s: loading separate MTP %s (incompatible storage or weights)\n", __func__, name);
     }
 
     ggml_context * ctx = ctx_for_buft(buft);

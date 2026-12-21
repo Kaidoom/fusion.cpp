@@ -83,6 +83,9 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
 
+    const llama_model * mtp_target = nullptr;
+    ggml_context_ptr mtp_ctx;
+
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {

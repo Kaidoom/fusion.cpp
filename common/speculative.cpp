@@ -3330,7 +3330,12 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
-        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
+        const auto paths = params.speculative.draft.mparams.get_paths();
+        const char * share = std::getenv("LLAMA_MTP_SHARE");
+        const bool share_mtp = spec_mtp && paths.size() == 1 && share && std::strcmp(share, "1") == 0;
+        llama_model * model_dft = share_mtp
+            ? llama_model_load_mtp_from_file(paths.front().c_str(), mparams, model_tgt)
+            : common_model_load(paths, mparams);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
             return;

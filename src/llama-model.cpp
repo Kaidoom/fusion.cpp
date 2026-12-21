@@ -2034,6 +2034,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         can_prefetch.insert(per_layer_tok_embd);
     }
 
+    // The draft owns the tensor headers. Only the target owns the backing buffers.
+    if (ml.mtp_ctx) {
+        for (auto * cur = ggml_get_first_tensor(ml.mtp_ctx.get()); cur; cur = ggml_get_next_tensor(ml.mtp_ctx.get(), cur)) {
+            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+        }
+        pimpl->ctxs_bufs.emplace_back(std::move(ml.mtp_ctx), std::vector<ggml_backend_buffer_ptr>{});
+    }
+
     // populate tensors_by_name
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
