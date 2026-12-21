@@ -44,6 +44,18 @@ inline bool llama_moe_qwen4_layout(const std::vector<ggml_tensor *> & experts) {
     }
 }
 
+// Nano routes through a latent up and down pair without a separate gate.
+inline bool llama_moe_nano_layout(const std::vector<ggml_tensor *> & experts) {
+    if (experts.size() != 2) {
+        return false;
+    }
+    const auto * up   = experts[0];
+    const auto * down = experts[1];
+    return up->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_MXFP4 &&
+           up->ne[0] == 768 && up->ne[1] == 4096 && up->ne[2] == 512 && up->ne[3] == 1 &&
+           down->ne[0] == 4096 && down->ne[1] == 768 && down->ne[2] == 512 && down->ne[3] == 1;
+}
+
 // plan() has already installed the new slots. Hide them from the first pass and skip CPU routes in both.
 template<class Fill>
 inline void llama_moe_split_slots(int32_t * dst, const int32_t * slots, std::size_t n,

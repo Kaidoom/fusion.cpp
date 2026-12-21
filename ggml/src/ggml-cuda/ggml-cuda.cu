@@ -2582,7 +2582,9 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
     }
 
     if (!streams.moe_graph) {
-        // Each pass has gate, up and down. The hit pass reads only slots the planner protected from eviction.
+        // Nano has no gate projection. Join at the first matmul that reads newly uploaded slots.
+        const bool nano = bank->type == GGML_TYPE_MXFP4;
+        const int per_pass = nano ? 2 : 3;
         int join = -1;
         int count = 0;
         const ggml_tensor * first[3] = {};
@@ -2591,27 +2593,32 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
             if (node->op != GGML_OP_MUL_MAT_ID) {
                 continue;
             }
-            if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || count >= 6) {
+            if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || count >= 2*per_pass) {
                 return false;
             }
-            if (count < 3) {
+            if (nano && (node->src[0]->type != GGML_TYPE_MXFP4 ||
+                    (count == 1 && node->src[2]->data != first[0]->src[2]->data) ||
+                    (count == 3 && node->src[2]->data != graph->nodes[join]->src[2]->data))) {
+                return false;
+            }
+            if (count < per_pass) {
                 first[count] = node;
             } else {
-                const ggml_tensor * hit = first[count - 3];
+                const ggml_tensor * hit = first[count - per_pass];
                 if (hit->src[0]->data != node->src[0]->data || hit->src[2]->data == node->src[2]->data) {
                     return false;
                 }
-                if (count == 3) {
+                if (count == per_pass) {
                     join = i;
                 }
             }
             ++count;
         }
-        if (count != 6) {
+        if (count != 2*per_pass) {
             return false;
         }
         streams.moe_join = join;
-        streams.moe_skip_fill = size == 0 && ggml_cuda_can_skip_moe_fill(graph, join, first[2]);
+        streams.moe_skip_fill = size == 0 && !nano && ggml_cuda_can_skip_moe_fill(graph, join, first[2]);
         ggml_cuda_set_device(ctx->device);
         if (!streams.moe_stream) {
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams.moe_stream, cudaStreamNonBlocking));

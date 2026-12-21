@@ -1033,6 +1033,12 @@ struct llama_moe_cache::impl {
         llama_moe_balance policy;
         bool host = true; // all of its experts are in host memory, else they are read with ggml_backend_tensor_get
 
+        bool unscaled() const {
+            return n_scalar == 0 && std::all_of(scale_rows.begin(), scale_rows.end(), [](const auto & rows) {
+                return rows[0] == 0 && rows[1] == 0;
+            });
+        }
+
         // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
         // a graph looks up all the layers of the group on one side: the host (lru and the slot maps) or the device
         // the state is copied to the other side before a graph that looks up there (see input)
@@ -1265,10 +1271,14 @@ struct llama_moe_cache::impl {
                 n_layer_main == 40 && std::all_of(groups.begin(), groups.end(), [](const group & g) {
                     return llama_moe_qwen4_layout(g.ref);
                 });
-        // Keep the fixed-share policy for Qwen4 unless the caller explicitly enables balancing.
+        const bool nano = model.arch == LLM_ARCH_NEMOCHONK && n_expert_used == 10 && n_layer_main == 40 &&
+                std::all_of(groups.begin(), groups.end(), [](const group & g) {
+                    return g.unscaled() && llama_moe_nano_layout(g.ref);
+                });
+        // Keep the fixed-share policy for Qwen4 and Nano unless explicitly enabled.
         const bool enabled = adaptive ? atoi(adaptive) == 1 : flash;
-        balance = cpu_share > 0.0f && cpu_share < 1.0f && model.arch == LLM_ARCH_QWEN4EXP &&
-                  (flash || qwen4) && enabled && devices.size() == 1 &&
+        const bool supported = (model.arch == LLM_ARCH_QWEN4EXP && (flash || qwen4)) || nano;
+        balance = cpu_share > 0.0f && cpu_share < 1.0f && supported && enabled && devices.size() == 1 &&
                   reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
                   strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend))), "CUDA") == 0;
 
@@ -1277,10 +1287,11 @@ struct llama_moe_cache::impl {
         const char * overlap = getenv("GGML_CUDA_MOE_OVERLAP");
         const bool qwen4_overlap = qwen4 && (overlap ? atoi(overlap) == 1 :
                 groups.size() == 1 && groups.front().ref.front()->type == GGML_TYPE_IQ4_XS);
-        if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_overlap)) {
+        const bool nano_overlap = nano && overlap && atoi(overlap) == 1;
+        if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_overlap || nano_overlap)) {
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             upload_moe = (upload_moe_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_async");
-            overlap_tokens = qwen4 ? 4 : 3;
+            overlap_tokens = nano ? 2 : (qwen4 ? 4 : 3);
         }
 
         // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
@@ -1518,10 +1529,11 @@ struct llama_moe_cache::impl {
                             (l.experts[0]->type == GGML_TYPE_IQ2_S || l.experts[0]->type == GGML_TYPE_IQ3_XXS ||
                              l.experts[0]->type == GGML_TYPE_IQ3_S || l.experts[0]->type == GGML_TYPE_IQ4_XS) &&
                             (l.experts[2]->type == GGML_TYPE_IQ4_NL || l.experts[2]->type == GGML_TYPE_Q2_0);
-                    if (upload_moe && g.host && g.n_scalar == 0 && (flash_layout || qwen4) &&
-                            std::all_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) {
-                                return rows[0] == 0 && rows[1] == 0;
-                            })) {
+                    const bool nano_pinned = nano_overlap && upload_moe &&
+                            std::all_of(l.experts.begin(), l.experts.end(), [&](const ggml_tensor * t) {
+                                return ggml_backend_buffer_get_type(t->buffer) == ggml_backend_dev_host_buffer_type(model.dev_layer(il));
+                            });
+                    if (upload_moe && g.host && g.unscaled() && (flash_layout || qwen4 || nano_pinned)) {
                         l.dual_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 2, g.ref[0]->ne[2]);
                         ggml_format_name(l.dual_map, "moe_cache.dual_map-%d", il);
                         layer_of[l.dual_map] = { il, true };

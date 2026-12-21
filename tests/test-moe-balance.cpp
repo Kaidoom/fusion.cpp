@@ -60,6 +60,37 @@ static bool test_qwen4_layouts() {
     return !llama_moe_qwen4_layout(pool);
 }
 
+static bool test_nano_layout() {
+    ggml_tensor up = {};
+    up.type = GGML_TYPE_MXFP4;
+    up.ne[0] = 768;
+    up.ne[1] = 4096;
+    up.ne[2] = 512;
+    up.ne[3] = 1;
+    ggml_tensor down = up;
+    std::swap(down.ne[0], down.ne[1]);
+    const std::vector<ggml_tensor *> pool = { &up, &down };
+    if (!llama_moe_nano_layout(pool) || llama_moe_nano_layout({ &down, &up }) ||
+            llama_moe_nano_layout({ &up }) || llama_moe_nano_layout({ &up, &up, &down })) {
+        return false;
+    }
+    for (auto * tensor : pool) {
+        tensor->type = GGML_TYPE_Q4_K;
+        if (llama_moe_nano_layout(pool)) {
+            return false;
+        }
+        tensor->type = GGML_TYPE_MXFP4;
+        for (int i = 0; i < 4; ++i) {
+            ++tensor->ne[i];
+            if (llama_moe_nano_layout(pool)) {
+                return false;
+            }
+            --tensor->ne[i];
+        }
+    }
+    return true;
+}
+
 static bool test_split_slots() {
     struct route { int32_t expert, slot; };
     const int32_t slots[] = { 6, 0, 4, 2, 1 };
@@ -195,8 +226,8 @@ static bool test_layer_budget() {
 }
 
 int main() {
-    if (!test_qwen4_layouts() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_quota(8, 256, 1320*1024) ||
+    if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
+            !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;

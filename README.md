@@ -80,6 +80,8 @@ On a Zen 5 build with AVX-512 VBMI, BITALG and VNNI, set `GGML_CPU_SPARSE_FFN=2`
 
 On the same Zen 5 builds, mode 2 also fuses Mistral Nano's MXFP4 expert projections, tanh soft cap and squared ReLU for batches of one or two tokens. It schedules only the active CPU routes and preserves the CPU dot product's accumulation order and Q8_0 activation scales. Larger batches and other expert shapes use the regular CPU operators. The kernel uses the existing compute workspace and requires no model conversion.
 
+For Mistral Nano MXFP4, set `LLAMA_MOE_REUSE=1 LLAMA_MOE_BALANCE=1` to balance misses between the CPU and a single CUDA device. With pinned host experts on one Ada GPU and CUDA 12 or later, add `GGML_CUDA_MOE_OVERLAP=1` to upload missing weights while cached experts run. Nano uses this path for two-token batches, including MTP verification with one draft token. These options work independently of the Zen 5 kernel. Set `LLAMA_MOE_STATS=1` to check scheduling and upload activity in the server log. Changing expert placement can change sampled responses.
+
 For Qwen4-35B-A3B RCO Q4_K_S, mode 2 covers Q2_K, Q3_K, Q4_K and IQ4_XS gate/up weights with IQ4_XS down weights, plus the last three gate/up types with Q4_K down weights. On a 16 GiB RTX 4080, try a GPU-resident input embedding, a CPU miss share of 0.90, a 1,728 MiB fit target and up to three draft tokens. Set `LLAMA_MOE_ELASTIC=1 LLAMA_MOE_STAGED=1 LLAMA_MOE_BORROW=1` to let the cache use idle memory at short contexts. Compare against `--moe-cache-cpu-share 0` to measure the cost of running every expert on the GPU.
 
 ## Measurements
