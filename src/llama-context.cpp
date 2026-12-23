@@ -588,7 +588,8 @@ llama_context::llama_context(
         const char * elastic = getenv("LLAMA_MOE_ELASTIC");
         constexpr uint32_t start_cells = 16384;
         if (elastic && atoi(elastic) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
-                model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
+                (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
+                hparams.indexer_head_size > 0 && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
                 !params_mem.no_alloc && !params_mem.mem_other && model.n_devices() == 1 && model.n_gpu_layers() >= hparams.n_layer() &&
                 cparams.moe_cache_size > 0 && cparams.moe_cache_cpu_share > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 !cparams.training && cparams.offload_kqv && cparams.flash_attn && !cparams.auto_fa && cparams.n_seq_max == 1 &&
