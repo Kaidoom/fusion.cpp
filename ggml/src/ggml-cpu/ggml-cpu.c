@@ -3512,35 +3512,58 @@ static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, co
         return true;
     }
 
-    // Keep each up tile local until its quantized activations are ready for the down projection.
-    const int jobs = count*(m/tile);
-    for (int job = ith; job < jobs; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
-        const int id = job/(m/tile);
-        const int i = active[id];
-        const int start = job%(m/tile)*tile;
-        const char * w = (const char *) up->data + route[i]*up->nb[2] + start*up->nb[1];
-        float y[tile];
-        for (int j = 0; j < tile; ++j) {
-            dot(k, y + j, 0, w + j*up->nb[1], 0, x + (i/used)*row, 0, 1);
-            const float v = y[j] > 0.0f ? 16.0f*tanhf(y[j]*(1.0f/16.0f)) : 0.0f;
-            y[j] = v*v;
+    // Both tokens can select the same expert. Give its tile to one worker while the weights are hot.
+    int first[2*used], next[2*used];
+    int groups = 0;
+    for (int id = 0; id < count; ++id) {
+        next[id] = -1;
+        int partner = -1;
+        if (active[id] >= used) {
+            for (int j = 0; j < id && active[j] < used; ++j) {
+                if (next[j] == -1 && route[active[j]] == route[active[id]]) {
+                    partner = j;
+                    break;
+                }
+            }
         }
-        for (int j = 0; j < tile; j += 32) {
-            ggml_sparse_pack_q8_tile(y + j, z + id*mid, (start + j)/32);
+        if (partner >= 0) {
+            next[partner] = id;
+        } else {
+            first[groups++] = id;
+        }
+    }
+
+    const int jobs = groups*(m/tile);
+    for (int job = ith; job < jobs; job = ggml_threadpool_chunk_add(p->threadpool, 1)) {
+        const int head = first[job/(m/tile)];
+        const int start = job%(m/tile)*tile;
+        const char * w = (const char *) up->data + route[active[head]]*up->nb[2] + start*up->nb[1];
+        for (int id = head; id >= 0; id = next[id]) {
+            const int i = active[id];
+            float y[tile];
+            for (int j = 0; j < tile; ++j) {
+                dot(k, y + j, 0, w + j*up->nb[1], 0, x + (i/used)*row, 0, 1);
+                const float v = y[j] > 0.0f ? 16.0f*tanhf(y[j]*(1.0f/16.0f)) : 0.0f;
+                y[j] = v*v;
+            }
+            for (int j = 0; j < tile; j += 32) {
+                ggml_sparse_pack_q8_tile(y + j, z + id*mid, (start + j)/32);
+            }
         }
     }
     ggml_barrier(p->threadpool);
 
     // The up projection advanced the shared counter once per job. Reuse it after the barrier.
     enum { block = 16 };
-    for (int job = ith; job < count*(k/block); job = ggml_threadpool_chunk_add(p->threadpool, 1) - jobs) {
-        const int id = job/(k/block);
-        const int i = active[id];
+    for (int job = ith; job < groups*(k/block); job = ggml_threadpool_chunk_add(p->threadpool, 1) - jobs) {
+        const int head = first[job/(k/block)];
         const int start = job%(k/block)*block;
-        const char * w = (const char *) down->data + route[i]*down->nb[2];
-        float * out = (float *) dst->data + i*k;
-        for (int j = start; j < start + block; ++j) {
-            dot(m, out + j, 0, w + j*down->nb[1], 0, z + id*mid, 0, 1);
+        const char * w = (const char *) down->data + route[active[head]]*down->nb[2];
+        for (int id = head; id >= 0; id = next[id]) {
+            float * out = (float *) dst->data + active[id]*k;
+            for (int j = start; j < start + block; ++j) {
+                dot(m, out + j, 0, w + j*down->nb[1], 0, z + id*mid, 0, 1);
+            }
         }
     }
     return true;

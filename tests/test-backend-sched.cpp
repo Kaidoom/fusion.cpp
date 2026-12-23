@@ -756,7 +756,7 @@ static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst
 }
 
 // Reuse one split copy across dense, sparse and empty batches. A skipped row must not retain the previous value.
-template<int width, int used, int tokens>
+template<int width, int used, int tokens, ggml_type type = GGML_TYPE_F32>
 static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
     constexpr int rows = used*tokens;
     static_assert(rows <= 32);
@@ -764,7 +764,7 @@ static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cp
     constexpr size_t graph_size = 64;
 
     ggml_context_ptr data(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
-    ggml_tensor * weights = ggml_new_tensor_3d(data.get(), GGML_TYPE_F32, k, width, 2);
+    ggml_tensor * weights = ggml_new_tensor_3d(data.get(), type, k, width, 2);
     ggml_tensor * x = ggml_new_tensor_3d(data.get(), GGML_TYPE_F32, k, used, tokens);
     ggml_tensor * ids = ggml_new_tensor_2d(data.get(), GGML_TYPE_I32, used, tokens);
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(data.get(), cpu));
@@ -775,7 +775,13 @@ static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cp
         w[j*k + j%k] = 1.0f;
         w[(width + j)*k + j%k] = -1.0f;
     }
-    ggml_backend_tensor_set(weights, w.data(), 0, ggml_nbytes(weights));
+    if (type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(weights, w.data(), 0, ggml_nbytes(weights));
+    } else {
+        std::vector<uint8_t> packed(ggml_nbytes(weights));
+        GGML_ASSERT(ggml_quantize_chunk(type, w.data(), packed.data(), 0, 2*width, k, nullptr) == packed.size());
+        ggml_backend_tensor_set(weights, packed.data(), 0, packed.size());
+    }
 
     const size_t size = graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
     ggml_context_ptr ctx(ggml_init({ size, nullptr, true }));
@@ -803,7 +809,8 @@ static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cp
         for (int i = 0; i < rows; ++i) {
             route[i] = (mask & (1u << i)) ? (i + pass)%2 : -1;
             for (int j = 0; j < k; ++j) {
-                input[i*k + j] = float(i*k + j + pass);
+                // Keep the Q8_0 activation scale exact for the MXFP4 dot product.
+                input[i*k + j] = type == GGML_TYPE_MXFP4 ? float((i + pass)*(127 - j)) : float(i*k + j + pass);
             }
         }
         ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
@@ -1558,6 +1565,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            case_begin("test_expert_result_copy %-8s rows=20", name_backend);
+            case_end(test_expert_result_copy<768, 10, 2, GGML_TYPE_MXFP4>(backend, cpu, use_device_host_buft));
 
             case_begin("test_expert_result_copy %-8s rows=30", name_backend);
             case_end(test_expert_result_copy<2560, 10, 3>(backend, cpu, use_device_host_buft));

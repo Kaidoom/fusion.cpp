@@ -2403,10 +2403,12 @@ static bool ggml_backend_cuda_set_mmid_rows_async(ggml_backend_t backend, const 
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
     // One bit per expert row, in token order. Qwen4 verification can fill all 32 bits.
     static const bool enable_qwen4 = ggml_cuda_env_int("GGML_CUDA_MOE_SPARSE_UPLOAD", 0) == 1;
+    const bool nano = src->ne[0] == 768 && src->ne[1] == 10 && src->ne[2] == 2 &&
+                      src->src[0] && src->src[0]->type == GGML_TYPE_MXFP4;
     const bool flash = src->ne[0] == 2560 && src->ne[1] == 10 && src->ne[2] <= 3;
     const bool qwen4 = enable_qwen4 && src->ne[0] == 2048 && src->ne[1] == 8 && src->ne[2] <= 4;
     if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_ADA_LOVELACE ||
-            src->type != GGML_TYPE_F32 || !(flash || qwen4) || src->ne[2] < 1 || src->ne[3] != 1 ||
+            src->type != GGML_TYPE_F32 || !(flash || qwen4 || nano) || src->ne[2] < 1 || src->ne[3] != 1 ||
             src->src[3] || src->src[4] || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
             !ggml_cuda_is_aligned(src, alignof(uint4)) || !ggml_cuda_is_aligned(dst, alignof(uint4)) ||
             !src->buffer || ggml_backend_buffer_get_type(src->buffer) != ggml_backend_cuda_host_buffer_type() ||
@@ -2576,6 +2578,22 @@ static bool ggml_cuda_can_skip_moe_fill(const ggml_cgraph * graph, int join, con
                                                 GGML_OP_MUL_MAT_ID, GGML_OP_ADD }, { join + 4 });
 }
 
+// Nano has two projections. With no fills the second pass is zero and the final add must alias the hits.
+static bool ggml_cuda_can_skip_nano_fill(const ggml_cgraph * graph, int join, const ggml_tensor * hits) {
+    if (graph->n_nodes != join + 8 || hits->ne[0] != 768 || hits->ne[1] != 10 || hits->ne[2] != 2 ||
+            hits->ne[3] != 1 || hits->type != GGML_TYPE_F32 || ggml_cuda_fusion_disabled()) {
+        return false;
+    }
+
+    const ggml_tensor * down = graph->nodes[join + 6];
+    const ggml_tensor * sum  = graph->nodes[join + 7];
+    return sum->src[0] == hits && sum->src[1] == down && sum->data == hits->data &&
+           sum->type == hits->type && ggml_are_same_shape(sum, hits) && ggml_are_same_stride(sum, hits) &&
+           down->src[2] == graph->nodes[join]->src[2] && !down->src[3] && !down->src[4] &&
+           ggml_can_fuse_subgraph(graph, join, { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
+                                                GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID, GGML_OP_ADD }, { join + 7 });
+}
+
 // The host cache planner has synchronized the router read, including all previous uses of these banks.
 // A zero-byte call marks a pass without any new slots.
 static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggml_cgraph * graph,
@@ -2625,7 +2643,8 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
             return false;
         }
         streams.moe_join = join;
-        streams.moe_skip_fill = size == 0 && !nano && ggml_cuda_can_skip_moe_fill(graph, join, first[2]);
+        streams.moe_skip_fill = size == 0 && (nano ? ggml_cuda_can_skip_nano_fill(graph, join, first[1])
+                                                   : ggml_cuda_can_skip_moe_fill(graph, join, first[2]));
         ggml_cuda_set_device(ctx->device);
         if (!streams.moe_stream) {
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams.moe_stream, cudaStreamNonBlocking));

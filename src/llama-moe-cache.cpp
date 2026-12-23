@@ -1505,6 +1505,13 @@ struct llama_moe_cache::impl {
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        if (nano_early) {
+            // Publish the route maps without a pageable staging copy before the expert uploads.
+            auto * pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
+            if (pinned && ggml_backend_buft_is_host(pinned)) {
+                buft_host = pinned;
+            }
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
