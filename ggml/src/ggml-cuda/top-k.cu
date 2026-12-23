@@ -151,25 +151,33 @@ static __global__ void top_k_radix_select(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ int histogram[NBINS];
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(BLOCK_SIZE == NBINS && BLOCK_SIZE % warp_size == 0);
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    const int bin = NBINS - 1 - tid;
+    __shared__ int totals[BLOCK_SIZE / warp_size];
 
     int count = 0;
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
-        count += block_histograms[offset + tid];
+        count += block_histograms[offset + bin];
     }
-    histogram[tid] = count;
-    __syncthreads();
 
-    if (tid == 0) {
-        top_k_radix_state state = states[row];
-        int bin = NBINS - 1;
-        while (bin > 0 && histogram[bin] < state.rank) {
-            state.rank -= histogram[bin--];
-        }
-        state.prefix |= (uint32_t) bin << shift;
-        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
-        states[row] = state;
+    // Scan from large keys to small keys. Only the bin containing rank updates the state.
+    const int rank = states[row].rank;
+    int prefix = warp_prefix_inclusive_sum<int, warp_size>(count);
+    if (lane == warp_size - 1) {
+        totals[warp] = prefix;
+    }
+    __syncthreads();
+    for (int i = 0; i < warp; ++i) {
+        prefix += totals[i];
+    }
+    if (prefix - count < rank && rank <= prefix) {
+        states[row].prefix |= (uint32_t) bin << shift;
+        states[row].prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row].rank = rank - (prefix - count);
     }
 }
 
@@ -338,7 +346,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
 #ifdef CUB_TOP_K_AVAILABLE
-    // a single row always uses DeviceTopK if available
+    // a single row skips bitonic selection
     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 #else
     const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
@@ -356,7 +364,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 
-    if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
+    // Sparse attention needs the same positions on tied scores during prompt and decode.
+    const bool indexer = src0->op == GGML_OP_LIGHTNING_INDEXER && k == 2048;
+    if (indexer || nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
         return;
     }
