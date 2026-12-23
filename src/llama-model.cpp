@@ -3386,6 +3386,10 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
 }
 
 llama_layer_input llama_model_dflash2_default_layer_input(const llama_model * target) {
+    // TensorFold Nano reads the input to the next mixer after each intermediate block.
+    if (target->arch == LLM_ARCH_NEMOCHONK && target->hparams.n_layer() == 40 && target->hparams.n_embd == 3072) {
+        return LLAMA_LAYER_INPUT_ATTN_MIX;
+    }
     // The original RadixArk Qwen4-35B-A3B checkpoint was trained on the input to attention.
     if (target->arch == LLM_ARCH_QWEN4EXP && target->type == LLM_TYPE_35B_A3B) {
         return LLAMA_LAYER_INPUT_ATTN_MIX;

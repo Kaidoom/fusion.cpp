@@ -260,6 +260,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * attn_in  = read(l.hc_attn_read, l.attn_norm, il);
+        if ((size_t) il < cparams.embeddings_layer_inp.size() &&
+                cparams.embeddings_layer_inp[il] == LLAMA_LAYER_INPUT_ATTN_MIX) {
+            res->t_layer_inp[il] = attn_in;
+        }
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         auto attend = [&]() {
             cb(attn_in, "attn_norm", il);
@@ -295,9 +299,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
 
-        // DFlash2 consumes the readout after block il as layer input il + 1.
+        // Keep the head readout for callers requesting the default layer input.
         if (il + 1 < n_layer && (size_t) (il + 1) < cparams.embeddings_layer_inp.size() &&
-                cparams.embeddings_layer_inp[il + 1] != LLAMA_LAYER_INPUT_NONE) {
+                cparams.embeddings_layer_inp[il + 1] == LLAMA_LAYER_INPUT_DEFAULT) {
             auto * feature = read(model.hc_head_read, model.output_norm, il);
             res->t_layer_inp[il + 1] = feature;
             cb(feature, "layer_inp", il + 1);

@@ -5488,8 +5488,8 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source) {
     const auto & target = ctx->get_model();
     const bool is_qwen4 = target.arch == LLM_ARCH_QWEN4EXP;
-    if (source == LLAMA_LAYER_INPUT_ATTN_MIX && !is_qwen4) {
-        throw std::runtime_error("DFlash attn_mix capture requires a Qwen4Exp target");
+    if (source == LLAMA_LAYER_INPUT_ATTN_MIX && !is_qwen4 && target.arch != LLM_ARCH_NEMOCHONK) {
+        throw std::runtime_error("DFlash attn_mix capture requires a Qwen4Exp or NemoChonk target");
     }
 
     const uint32_t n_layer = target.hparams.n_layer();

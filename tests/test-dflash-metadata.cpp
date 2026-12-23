@@ -2,6 +2,7 @@
 #include "llama-ext.h"
 #include "models/models.h"
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -32,7 +33,27 @@ static void test_dflash2_reserve() {
     GGML_ASSERT(!graph::can_trim_reserve(reserve, 8));
 }
 
+static void test_nano_block_readout() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_NEMOCHONK, llama_model_default_params()));
+    GGML_ASSERT(model);
+    auto & hp = model->hparams;
+    hp.n_embd = 3072;
+    hp.n_layer_all = 40;
+    GGML_ASSERT(llama_model_dflash2_default_layer_input(model.get()) == LLAMA_LAYER_INPUT_ATTN_MIX);
+
+    // A bundled MTP layer is outside the target trunk.
+    hp.n_layer_all = 41;
+    hp.n_layer_nextn = 1;
+    GGML_ASSERT(llama_model_dflash2_default_layer_input(model.get()) == LLAMA_LAYER_INPUT_ATTN_MIX);
+    hp.n_layer_nextn = 0;
+    GGML_ASSERT(llama_model_dflash2_default_layer_input(model.get()) == LLAMA_LAYER_INPUT_DEFAULT);
+    hp.n_layer_all = 40;
+    hp.n_embd = 4096;
+    GGML_ASSERT(llama_model_dflash2_default_layer_input(model.get()) == LLAMA_LAYER_INPUT_DEFAULT);
+}
+
 int main() {
+    test_nano_block_readout();
     test_dflash2_reserve();
     GGML_ASSERT(common_dflash_parse_layer_input(nullptr, nullptr) == LLAMA_LAYER_INPUT_NONE);
     GGML_ASSERT(common_dflash_parse_layer_input("attn_mix", nullptr) == LLAMA_LAYER_INPUT_ATTN_MIX);
