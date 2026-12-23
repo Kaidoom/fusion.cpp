@@ -1127,6 +1127,13 @@ void llama_context::sched_sync_family() {
     }
 }
 
+// A single-stream Nano draft proposes one token at a time. Larger batches only update its caches.
+static bool nano_mtp_split(const llama_model & model, const llama_cparams & p) {
+    return p.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK &&
+           p.n_seq_max == 1 && p.n_outputs_max == 1 && p.causal_attn && p.n_ubatch > 1 &&
+           !p.embeddings && !p.cb_eval && !p.training && !p.pipeline_parallel;
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1174,7 +1181,7 @@ void llama_context::sched_reserve() {
         }
     }
 
-    // avoid reserving graphs with zero outputs - assume one output per sequence
+    // Assume one output per sequence for generation.
     const int n_outputs = n_seqs;
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -1223,7 +1230,8 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    const bool split_mtp = nano_mtp_split(model, cparams);
+    const uint32_t n_outputs_pp = split_mtp ? 0 : std::min(n_tokens, cparams.n_outputs_max);
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
@@ -1274,9 +1282,21 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        // During automatic fitting, keep the larger of the catch-up and proposal workspaces on each backend.
+        std::vector<size_t> tg_sizes;
+        if (split_mtp && model.no_alloc()) {
+            tg_sizes.resize(backend_buf_exp_size.size());
+        }
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc(),
+                tg_sizes.empty() ? nullptr : tg_sizes.data());
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
+        }
+        if (split_mtp) {
+            graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+            for (size_t i = 0; i < tg_sizes.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], tg_sizes[i]);
+            }
         }
 
         n_splits_tg        = ggml_backend_sched_get_n_splits(sched.get());
@@ -1473,7 +1493,7 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-        const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
+        const uint32_t n_outputs_max = nano_mtp_split(model, cparams) ? 0 : std::min(n_tokens, cparams.n_outputs_max);
 
         std::vector<size_t> sizes_prev;
         for (ggml_backend_t backend : backend_ptrs) {
@@ -2816,8 +2836,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // Only masked batches with no requested outputs fit the larger MTP catch-up plan.
+    const bool mtp_single = nano_mtp_split(model, cparams) && (n_outputs_all > 0 || !cparams.embeddings_nextn_masked);
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, mtp_single ? 1 : cparams.n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3595,7 +3617,7 @@ static void ubatch_prepare_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || nano_mtp_split(model, cparams));
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -3625,6 +3647,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
     gparams.is_reserve = true;
+    if (n_outputs == 0) {
+        gparams.cparams.embeddings_nextn_masked = true;
+    }
 
     res->reset();
 

@@ -332,7 +332,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     auto * attn = build_mqa(inp, cur, il);
 
     // MTP catch-up needs only the indexer and KV writes already added by build_mqa.
-    if (n_outputs == 0 && cparams.embeddings_nextn_masked && !cparams.embeddings && !cparams.training && !cparams.cb_eval) {
+    if (!attn) {
         return nullptr;
     }
     auto * residual = ggml_add(ctx0, x, attn);
@@ -344,7 +344,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
-    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
+    const bool store_only = il == n_layer && n_outputs == 0 && cparams.embeddings_nextn_masked &&
+            !cparams.embeddings && !cparams.training && !cparams.cb_eval;
+    auto * q = store_only ? nullptr : ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);

@@ -9,7 +9,11 @@
 static std::vector<float> run(llama_model * model, bool masked) {
     auto params = llama_context_default_params();
     params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-    params.n_ctx = 1024;
+    params.n_ctx = 4096;
+    if (masked) {
+        params.n_outputs_max = 1;
+        params.n_outputs_max_per_seq = 1;
+    }
     params.n_batch = params.n_ubatch = 256;
     llama_context_ptr ctx(llama_init_from_model(model, params));
     GGML_ASSERT(ctx);
@@ -41,8 +45,8 @@ static std::vector<float> run(llama_model * model, bool masked) {
         }
     };
 
-    // Replace the last proposal after both verification and prefill batches.
-    for (int n : { 1, 2, 7, 256, 256, 2, 1 }) {
+    // Cross the sparse indexer threshold and rewind the proposal after each batch.
+    for (int n : { 1, 2, 7, 256, 256, 256, 256, 256, 256, 256, 256, 2, 1 }) {
         decode(n, false);
         decode(1, true);
         --pos;

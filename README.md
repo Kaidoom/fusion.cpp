@@ -88,7 +88,9 @@ On Nano, `LLAMA_MOE_SHARED=2` starts the router before attention on cached layer
 
 With early routing, try `LLAMA_MOE_BALANCE=2` and `--moe-cache-cpu-share 0.825` for Nano MXFP4. This mode estimates the cost of two-token verification using timings from a Ryzen 9 9900X and RTX 4080. It accounts for repeated rows and memory bandwidth shared with uploads. It requires the single-GPU overlap settings above and `GGML_CPU_SPARSE_FFN=2`. Other batch sizes use the existing scheduler. Use `LLAMA_MOE_BALANCE=1` to keep the original cost estimates while testing early routing. Changing the estimates or CPU share can change which experts run on each processor.
 
-During MTP catch-up, Nano updates the attention and indexer caches. Fusion skips the remaining expert and output work when the batch requests no predictions or hidden states. Draft generation still uses the full MTP head.
+For Nano MTP, Fusion writes the indexer keys and attention K/V directly during masked catch-up. The single-slot server reserves separate graph shapes for these updates and for full one-token predictions. Automatic fitting uses the larger workspace on each backend. At 131,072 context with a 256-token draft microbatch and Q4_0 draft KV, this reduced the draft workspace from 277 to 12 MiB on an RTX 4080. The additional capacity goes to the expert cache with `--moe-cache-fit`. A fixed `--moe-cache-mib` leaves the savings available for other GPU work.
+
+CUDA selects the same positions on tied scores during prefill and decode for the 2,048-position lightning indexer. This can change responses relative to builds that chose different tied positions. CPU and GPU expert routing can still affect reproducibility.
 
 With a separate Nano MTP file and `--load-mode none`, set `LLAMA_MTP_SHARE=1` to reuse the target's Q8_0 token embedding and output head. Fusion compares every byte at load time and checks the tensor layout and buffer type. A mismatch loads that weight separately. A matching 3072 x 262144 pair saves 816 MiB per tensor on its assigned device. Leave the variable unset to disable sharing.
 
