@@ -755,6 +755,74 @@ static bool count_copy_cb(ggml_backend_t, const ggml_tensor *, ggml_tensor * dst
     return false;
 }
 
+// A normalized two-token input can share its Q8_1 scratch across all three projections.
+static test_result test_q8_qkv(ggml_backend_t gpu, ggml_backend_t cpu) {
+    constexpr int width = 3072;
+    constexpr int rows[] = { 3072, 9216, 4608 };
+    constexpr size_t graph_size = 64;
+    ggml_context_ptr data(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * w[3];
+    for (int i = 0; i < 3; ++i) {
+        w[i] = ggml_new_tensor_2d(data.get(), GGML_TYPE_Q8_0, width, rows[i]);
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(data.get(), gpu));
+    if (!buf) {
+        return skip("requires 53 MiB for Q8_0 weights");
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::mt19937 rng(89);
+    std::vector<float> values(128*width);
+    std::vector<uint8_t> packed(128*ggml_row_size(GGML_TYPE_Q8_0, width));
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < rows[i]; j += 128) {
+            for (float & v : values) {
+                v = (int(rng()%255) - 127)/128.0f;
+            }
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, values.data(), packed.data(), 0, 128, width, nullptr);
+            ggml_backend_tensor_set(w[i], packed.data(), j*w[i]->nb[1], packed.size());
+        }
+    }
+
+    // Keeping K as an additional output forces a reference run without QKV fusion.
+    std::vector<float> ref;
+    for (bool observe : { true, false }) {
+        const size_t size = graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+        ggml_context_ptr ctx(ggml_init({ size, nullptr, true }));
+        ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, 2);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+        ggml_set_input(x);
+        ggml_set_input(s);
+        ggml_tensor * norm = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), x, 1e-6f), s);
+        ggml_tensor * q = ggml_mul_mat(ctx.get(), w[0], norm);
+        ggml_tensor * k = ggml_mul_mat(ctx.get(), w[1], norm);
+        ggml_tensor * v = ggml_mul_mat(ctx.get(), w[2], norm);
+        ggml_tensor * out = ggml_concat(ctx.get(), ggml_concat(ctx.get(), q, k, 0), v, 0);
+        if (observe) {
+            ggml_set_output(k);
+        }
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        ggml_build_forward_expand(gf, out);
+        auto sched = create_test_scheduler({ gpu, cpu }, graph_size, false);
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("failed to allocate QKV graph");
+        }
+        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(s, values.data() + 2*width, 0, ggml_nbytes(s));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute QKV graph");
+        }
+        std::vector<float> result(ggml_nelements(out));
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+        if (observe) {
+            ref = result;
+        } else if (result != ref) {
+            return fail("QKV projection changed when K was no longer observed");
+        }
+    }
+    return TEST_OK;
+}
+
 // Reuse one split copy across dense, sparse and empty batches. A skipped row must not retain the previous value.
 template<int width, int used, int tokens, ggml_type type = GGML_TYPE_F32>
 static test_result test_expert_result_copy(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
@@ -1554,6 +1622,11 @@ int main(int argc, char ** argv) {
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
         ggml_backend_t backend      = backend_ptrs[b_id];
         const char *   name_backend = ggml_backend_name(backend);
+
+        if (strncmp(name_backend, "CUDA", 4) == 0) {
+            case_begin("test_q8_qkv %-8s", name_backend);
+            case_end(test_q8_qkv(backend, cpu));
+        }
 
         for (bool use_device_host_buft : { false, true }) {
             // without a host buffer type this case is a duplicate of the pageable one

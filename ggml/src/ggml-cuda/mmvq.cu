@@ -1087,6 +1087,54 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Two-token Nano verification. Write the three projections directly into the concatenated rows.
+static __global__ void nano_qkv_q8_0(const block_q8_0 * q, const block_q8_0 * k, const block_q8_0 * v,
+                                    const block_q8_1 * x, float * dst) {
+    constexpr int blocks = 3072/QK8_0;
+    constexpr int stride = GGML_PAD(3072, MATRIX_ROW_PADDING)/QK8_1;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row  = blockIdx.x;
+    const block_q8_0 * w = row < 3072 ? q + row*blocks :
+                           row < 12288 ? k + (row - 3072)*blocks : v + (row - 12288)*blocks;
+
+    // Match the four-warp Q8_0 MMVQ block order. Each lane handles eight values of a weight block.
+    float a = 0.0f;
+    float b = 0.0f;
+#pragma unroll
+    for (int i = 0; i < blocks; i += 32) {
+        const int ib = i + warp*8 + lane/4;
+        a += vec_dot_q8_0_q8_1(w, x + ib,          ib, lane%4*2);
+        b += vec_dot_q8_0_q8_1(w, x + ib + stride, ib, lane%4*2);
+    }
+
+    __shared__ float partial[4][2][32];
+    partial[warp][0][lane] = a;
+    partial[warp][1][lane] = b;
+    __syncthreads();
+
+    if (warp < 2) {
+        float sum = partial[0][warp][lane];
+#pragma unroll
+        for (int j = 1; j < 4; ++j) {
+            sum = __fadd_rn(sum, partial[j][warp][lane]);
+        }
+        sum = warp_reduce_sum<32, true>(sum);
+        if (lane == 0) {
+            dst[row + warp*16896] = sum;
+        }
+    }
+}
+
+void ggml_cuda_nano_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,
+                        const ggml_tensor * v, const void * x_q8_1, ggml_tensor * dst) {
+    const ggml_cuda_kernel_launch_params params(dim3(16896), dim3(32, 4), 0, ctx.stream());
+    ggml_cuda_kernel_launch(nano_qkv_q8_0, params, (const block_q8_0 *) q->data, (const block_q8_0 *) k->data,
+                            (const block_q8_0 *) v->data, (const block_q8_1 *) x_q8_1, (float *) dst->data);
+}
+#endif
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.

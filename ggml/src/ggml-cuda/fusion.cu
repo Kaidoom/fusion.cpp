@@ -2009,6 +2009,45 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static int ggml_cuda_try_fuse_nano_qkv(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+    ggml_tensor * const * n = graph->nodes + i;
+    if (n[0]->ne[1] != 2 || n[0]->ne[0] != 3072 || n[0]->src[0]->type != GGML_TYPE_Q8_0 ||
+            ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_ADA_LOVELACE ||
+            !ctx->stream_context().concurrent_events.empty() ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT,
+                                                GGML_OP_MUL_MAT, GGML_OP_CONCAT }, { i + 4 })) {
+        return 0;
+    }
+
+    const ggml_tensor * x = n[0]->src[1];
+    if (x->ne[0] != 3072 || !ggml_is_matrix(x) || n[1]->ne[0] != 9216 || n[3]->ne[0] != 4608 ||
+            n[2]->src[0] != n[0] || n[2]->src[1] != n[1] || ggml_get_op_params_i32(n[2], 0) != 0 ||
+            n[4]->src[0] != n[2] || n[4]->src[1] != n[3] || ggml_get_op_params_i32(n[4], 0) != 0 ||
+            !ggml_is_contiguous(n[4])) {
+        return 0;
+    }
+    for (int j : { 0, 1, 3 }) {
+        const ggml_tensor * w = n[j]->src[0];
+        if (n[j]->src[1] != x || n[j]->type != GGML_TYPE_F32 || w->type != GGML_TYPE_Q8_0 ||
+                !ggml_is_matrix(w) || !ggml_is_contiguous(w) || ggml_get_src_scale(n[j], 0) || ggml_get_src_scale(n[j], 1) ||
+                !w->buffer || ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+            return 0;
+        }
+    }
+
+    // Read only the quantized rows written by the current RMS norm. The final concat can reuse scratch.
+    const ggml_tensor * scratch = ggml_cuda_convert_scratch(x);
+    const void * rows = ggml_cuda_convert_lookup(*ctx, x, GGML_TYPE_Q8_1);
+    const int output = i + 4;
+    if (!scratch || !rows || ggml_cuda_tensors_overlap(scratch, n[4]) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, &output, 1, x, true)) {
+        return 0;
+    }
+
+    ggml_cuda_nano_qkv(*ctx, n[0]->src[0], n[1]->src[0], n[3]->src[0], rows, n[4]);
+    return 4;
+}
+
 static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
     const ggml_tensor * mm = graph->nodes[i];
     if (mm->ne[0] != 324 || mm->ne[1] != 3 || mm->src[0]->ne[0] != 10240 ||
@@ -2058,6 +2097,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_nano_qkv(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_hc_down_inject(cuda_ctx, cgraph, i)) {
             return n;
         }
