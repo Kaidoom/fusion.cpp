@@ -20,7 +20,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool sparse_mask = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -286,6 +286,21 @@ static __global__ void flash_attn_ext_vec(
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
+        // A warp owns 32 consecutive keys. Skip rows hidden from every query in the tile.
+        uint32_t visible = 0;
+        if constexpr (sparse_mask) {
+            static_assert(nthreads_KQ == 32 && nthreads_V == 32 && WARP_SIZE == 32, "expected a warp per row");
+            bool live = false;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                live |= __half2float(maskh[j*ne11 + tid]) != -INFINITY;
+            }
+            visible = ggml_cuda_ballot(live);
+            if (!visible) {
+                continue;
+            }
+        }
+
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
@@ -293,10 +308,12 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             KQ_max_new[j] = KQ_max[j];
+            if constexpr (sparse_mask) {
+                KQ_reg[j] = -INFINITY;
+            }
         }
 
-#pragma unroll
-        for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+        auto score = [&](const int i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
 
@@ -320,6 +337,17 @@ static __global__ void flash_attn_ext_vec(
                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
                     KQ_reg[j] = sum;
                 }
+            }
+        };
+        if constexpr (sparse_mask) {
+            // Visit live keys in lane order to match the dense reduction.
+            for (uint32_t bits = visible; bits; bits &= bits - 1) {
+                score(__ffs(bits) - 1);
+            }
+        } else {
+#pragma unroll
+            for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+                score(i_KQ_0);
             }
         }
 
@@ -359,8 +387,7 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
-#pragma unroll
-        for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+        auto accumulate = [&](const int k0) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
             const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
 
@@ -414,6 +441,18 @@ static __global__ void flash_attn_ext_vec(
                 }
             }
 #endif // V_DOT2_F32_F16_AVAILABLE
+        };
+        if constexpr (sparse_mask) {
+            // Keep the first value paired with the rescale, even if its probability is zero.
+            accumulate(0);
+            for (uint32_t bits = visible & ~1u; bits; bits &= bits - 1) {
+                accumulate(__ffs(bits) - 1);
+            }
+        } else {
+#pragma unroll
+            for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+                accumulate(k0);
+            }
         }
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
@@ -589,10 +628,23 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
                                        : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
         }
     }
+    const fattn_kernel_t split_kernel = fattn_kernel;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (D == 256 && !use_logit_softcap && type_K == type_V && (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0)) {
+        const ggml_tensor * mask = dst->src[3];
+        // Keep the dense kernel for short contexts and for indexed or expanded masks.
+        if (cc >= GGML_CUDA_CC_ADA_LOVELACE && dst->src[0]->ne[1] == cols_per_block &&
+                !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+                mask && mask->op == GGML_OP_TOP_K_MASK && mask->ne[0] == dst->src[1]->ne[1] &&
+                mask->ne[0] >= 4*mask->src[1]->ne[0] && !mask->src[3] && !mask->src[4]) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, false, false, true>;
+        }
+    }
+#endif
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false, WARP_SIZE, false, split_kernel);
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>

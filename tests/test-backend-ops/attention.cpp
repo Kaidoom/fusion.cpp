@@ -462,6 +462,36 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_top_k : public test_flash_attn_ext {
+    test_flash_attn_ext_top_k(ggml_type type, int64_t nb)
+        : test_flash_attn_ext(256, 256, 1, {16, 1}, 8192, nb, true, false, 0, 0, GGML_PREC_F32, type, type) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",top_k_mask=2048";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2048, nb);
+        ggml_set_name(ids, "ids");
+        out->src[3] = ggml_top_k_mask(ctx, out->src[3], ids, nullptr, nullptr, nullptr);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::vector<int32_t> rows(ggml_nelements(ids));
+        // Include empty tiles, disjoint lanes and overlap between queries.
+        for (int64_t j = 0; j < nb; ++j) {
+            for (int64_t i = 0; i < ids->ne[0]; ++i) {
+                rows[j*ids->ne[0] + i] = (i/16)*64 + (i%16)*2 + (i%3 == 0 ? j : 0);
+            }
+        }
+        ggml_backend_tensor_set(ids, rows.data(), 0, ggml_nbytes(ids));
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -1625,6 +1655,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_top_k(type, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_top_k(type, 2));
+    }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
