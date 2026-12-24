@@ -333,6 +333,97 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// A group of eight lanes scores two keys. Reuse their dequantized values across both verification queries.
+static constexpr int INDEXER_DECODE_THREADS = 128;
+static constexpr int INDEXER_DECODE_LANES   = 8;
+static constexpr int INDEXER_DECODE_ROWS    = 2;
+static constexpr int INDEXER_DECODE_KEYS    = INDEXER_DECODE_THREADS/INDEXER_DECODE_LANES*INDEXER_DECODE_ROWS;
+
+template <int N_QUERY, ggml_type TYPE_K>
+static __global__ void lightning_indexer_kernel_decode(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int n_kv, size_t nb1, size_t nb3, size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3, size_t nbw1, size_t nbw3, size_t nbm1, size_t nbm3, int64_t nem3) {
+    constexpr int lanes  = INDEXER_DECODE_LANES;
+    constexpr int rows   = INDEXER_DECODE_ROWS;
+    constexpr int groups = INDEXER_DECODE_THREADS/lanes;
+    constexpr int parts  = 128/(4*lanes);
+    const int lane   = threadIdx.x % lanes;
+    const int group  = threadIdx.x / lanes;
+    const int base   = blockIdx.x * INDEXER_DECODE_KEYS;
+    const int stream = blockIdx.z;
+
+    const char * q_base = (const char *) Q + stream*nbq3;
+    const char * w_base = (const char *) W + stream*nbw3;
+    const char * m_base = (const char *) M + (stream % nem3)*nbm3;
+    char * dst_base = (char *) dst + stream*nb3;
+
+    float4 keys[rows][parts];
+    constexpr dequantize_V_t dequantize = get_dequantize_V<TYPE_K, float, 4>();
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        const int row = base + r*groups + group;
+#pragma unroll
+        for (int p = 0; p < parts; ++p) {
+            if (row < n_kv) {
+                dequantize(K + stream*nbk3 + row*nbk2, &keys[r][p], (lane + p*lanes)*4);
+            } else {
+                keys[r][p] = make_float4(0, 0, 0, 0);
+            }
+        }
+    }
+
+    __shared__ float results[N_QUERY][INDEXER_DECODE_KEYS];
+#pragma unroll
+    for (int t = 0; t < N_QUERY; ++t) {
+        float scores[rows] = {};
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float weight = ((const float *) (w_base + t*nbw1))[h];
+            const float4 * query = (const float4 *) (q_base + t*nbq2 + h*nbq1);
+            float dot[rows][parts] = {};
+#pragma unroll
+            for (int p = 0; p < parts; ++p) {
+                const float4 q = query[lane + p*lanes];
+#pragma unroll
+                for (int r = 0; r < rows; ++r) {
+                    ggml_cuda_mad(dot[r][p], q.x, keys[r][p].x);
+                    ggml_cuda_mad(dot[r][p], q.y, keys[r][p].y);
+                    ggml_cuda_mad(dot[r][p], q.z, keys[r][p].z);
+                    ggml_cuda_mad(dot[r][p], q.w, keys[r][p].w);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < rows; ++r) {
+                // Reproduce the vector kernel's XOR reductions at offsets 16 and 8 before the lane shuffles.
+                const float lo = __fadd_rn(dot[r][0], dot[r][2]);
+                const float hi = __fadd_rn(dot[r][1], dot[r][3]);
+                const float sum = warp_reduce_sum<lanes, true>(__fadd_rn(lo, hi));
+                scores[r] += (sum > 0.0f ? sum : 0.0f)*weight;
+            }
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < rows; ++r) {
+                results[t][r*groups + group] = scores[r];
+            }
+        }
+    }
+
+    __syncthreads();
+    const int row = base + threadIdx.x;
+    if (threadIdx.x < INDEXER_DECODE_KEYS && row < n_kv) {
+#pragma unroll
+        for (int t = 0; t < N_QUERY; ++t) {
+            const half * mask = (const half *) (m_base + t*nbm1);
+            float * output = (float *) (dst_base + t*nb1);
+            output[row] = results[t][threadIdx.x] + __half2float(mask[row]);
+        }
+    }
+}
+#endif
+
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
@@ -555,6 +646,19 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cc >= GGML_CUDA_CC_ADA_LOVELACE && n_embd == 128 && n_head == 4 && (n_batch == 1 || n_batch == 2) &&
+            n_kv >= 4096 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0)) {
+        const dim3 grid((n_kv + INDEXER_DECODE_KEYS - 1)/INDEXER_DECODE_KEYS, 1, n_stream);
+        const auto kernel = k->type == GGML_TYPE_Q8_0
+            ? (n_batch == 2 ? lightning_indexer_kernel_decode<2, GGML_TYPE_Q8_0> : lightning_indexer_kernel_decode<1, GGML_TYPE_Q8_0>)
+            : (n_batch == 2 ? lightning_indexer_kernel_decode<2, GGML_TYPE_Q4_0> : lightning_indexer_kernel_decode<1, GGML_TYPE_Q4_0>);
+        kernel<<<grid, INDEXER_DECODE_THREADS, 0, ctx.stream()>>>(
+            q_d, k_d, w_d, m_d, dst_d, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3);
+        return;
+    }
+#endif
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {

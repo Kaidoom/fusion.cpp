@@ -2154,6 +2154,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Decode, paired verification and the vector fallback, including a partial key block and shared masks.
+    for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int bs : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, bs, 2, 1, type_K));
+        }
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 4096, 2, 2, 2, type_K));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 4095, 2, 1, 1, type_K));
+    }
+
     // Token and key tails of the vector (batch < 8) and XMX indexer kernels; 129 tokens span two work-groups.
     for (int kv : { 255, 4097 }) {
         for (int bs : { 1, 7, 8, 33, 129 }) {
