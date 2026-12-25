@@ -354,7 +354,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+    // Keep single-token decode and paired MTP verification on the vector path.
+    int64_t n_kv_max = 0;
+    if (q && mask && mask->ne[1] > 2 && !cparams.training) {
+        const char * sparse = getenv("LLAMA_NANO_SPARSE_PREFILL");
+        if (!sparse || atoi(sparse) != 0) {
+            n_kv_max = hparams.indexer_top_k;
+        }
+    }
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask, n_kv_max);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * routed, int il, const llm_graph_build_shared_fn & shared_input) {

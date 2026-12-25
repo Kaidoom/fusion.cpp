@@ -102,6 +102,10 @@ CUDA selects the same positions on tied scores during prefill and decode for the
 
 On Ada and newer NVIDIA GPUs, vector attention skips masked keys during Nano decode and two-token verification. Each warp visits the positions visible to either query in the original order and applies each query's mask separately. This path requires 256-wide heads, matching Q8_0 or Q4_0 K/V, and a fused top-k mask covering at most a quarter of the key range. For Nano's 2,048 selections it starts at 8,192 key rows. Shorter contexts and other layouts keep the existing kernels.
 
+For Nano prefill, Fusion passes the indexer's selection limit to Flash Attention so that supported backends can skip masked positions ([llama.cpp #35176](https://github.com/ggml-org/llama.cpp/pull/35176)). On an RTX 4080 with 2,048 picks, the wide CUDA kernel starts at 32,768 KV rows. The hint stays off for one or two queries per stream, cache-only passes and indexed KV rows. Set `LLAMA_NANO_SPARSE_PREFILL=0` before launching the server to restore the previous prefill path. The different accumulation order can change sampled responses.
+
+The 256-wide sparse CUDA 8x8 kernel falls back to dense attention on SM 86 due to [a reported correctness issue](https://github.com/ggml-org/llama.cpp/issues/35232).
+
 Nano's four-head indexer also shares key loads and dequantization between two verification queries. Groups of eight CUDA lanes score keys while preserving the vector kernel's floating-point reduction order. Fusion selects this path automatically for one or two queries on Ada and newer NVIDIA GPUs with 128-wide indexer heads and at least 4,096 Q8_0 or Q4_0 key rows. Each query retains its own weights and mask.
 
 For one or two decode rows on Ada and newer NVIDIA GPUs, Fusion builds each long attention mask in parallel tiles of 8,192 positions. Each tile restores the original mask values for the selected positions in its range. This path handles contiguous, aligned FP16 masks with 2,048 direct picks and 8,192 to 1,048,576 positions. Broadcast masks, block selections, auxiliary scores, extra cells and other layouts keep the general kernel.

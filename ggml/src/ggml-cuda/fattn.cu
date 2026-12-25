@@ -463,6 +463,11 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
+    // The 256-wide sparse 8x8 kernel can return incorrect results on SM 86 (llama.cpp #35232).
+    if (cc == GGML_CUDA_CC_AMPERE_GA10X && ncols1 == 8 && ncols2 == 8 && Q->ne[0] == 256 && V->ne[0] == 256) {
+        return false;
+    }
+
     // On CDNA only the DKQ=576 kernel variant with ncols2=16 is compiled with sparse support.
     if (amd_mfma_available(cc) && !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 1, 16)) {
         return false;
