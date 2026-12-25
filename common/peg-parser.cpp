@@ -2037,7 +2037,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
     };
 
     // Generate GBNF for a parser
-    std::function<std::string(common_peg_parser_id)> to_gbnf = [&](common_peg_parser_id id) -> std::string {
+    std::function<std::string(common_peg_parser_id, bool)> to_gbnf = [&](common_peg_parser_id id, bool permute_schema) -> std::string {
         const auto & parser = parsers_.at(id);
 
         return std::visit([&](const auto & p) -> std::string {
@@ -2056,7 +2056,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
             } else if constexpr (std::is_same_v<T, common_peg_sequence_parser>) {
                 std::string s;
                 for (const auto & child : p.children) {
-                    auto child_gbnf = to_gbnf(child);
+                    auto child_gbnf = to_gbnf(child, permute_schema);
                     if (child_gbnf.empty()) {
                         continue;
                     }
@@ -2078,7 +2078,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
                     if (!s.empty()) {
                         s += " | ";
                     }
-                    auto child_gbnf = to_gbnf(child);
+                    auto child_gbnf = to_gbnf(child, permute_schema);
                     const auto & child_parser = effective_parser(child);
                     if (std::holds_alternative<common_peg_choice_parser>(child_parser)) {
                         s += "(" + child_gbnf + ")";
@@ -2088,7 +2088,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
                 }
                 return s;
             } else if constexpr (std::is_same_v<T, common_peg_repetition_parser>) {
-                auto child_gbnf = to_gbnf(p.child);
+                auto child_gbnf = to_gbnf(p.child, permute_schema);
                 const auto & child_parser = effective_parser(p.child);
                 if (std::holds_alternative<common_peg_choice_parser>(child_parser) ||
                     std::holds_alternative<common_peg_sequence_parser>(child_parser)) {
@@ -2154,23 +2154,23 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
                 std::vector<std::string> branch_rests;
                 for (size_t b = 0; b < p.branches.size(); b++) {
                     auto rest = p.branches[b].rest;
-                    branch_rests.push_back(rest == COMMON_PEG_INVALID_PARSER_ID ? "" : builder.add_rule(prefix + "-rest-" + std::to_string(b), to_gbnf(rest)));
+                    branch_rests.push_back(rest == COMMON_PEG_INVALID_PARSER_ID ? "" : builder.add_rule(prefix + "-rest-" + std::to_string(b), to_gbnf(rest, permute_schema)));
                 }
                 return gbnf_including_grammar(builder, prefix, p.matcher, reachable.tokens, branch_rests, p.optional);
             } else if constexpr (std::is_same_v<T, common_peg_schema_parser>) {
                 if (schema_delegates(p)) {
-                    return to_gbnf(p.child);
+                    return to_gbnf(p.child, permute_schema);
                 }
-                return builder.add_schema(p.name, *p.node);
+                return builder.add_schema(p.name, *p.node, permute_schema);
             } else if constexpr (std::is_same_v<T, common_peg_rule_parser>) {
                 return p.name;
             } else if constexpr (std::is_same_v<T, common_peg_ref_parser>) {
                 // Refs should not exist after flattening, but kept just in case
                 return p.name;
             } else if constexpr (std::is_same_v<T, common_peg_tag_parser>) {
-                return to_gbnf(p.child);
+                return to_gbnf(p.child, permute_schema || p.permute_schema);
             } else if constexpr (std::is_same_v<T, common_peg_atomic_parser>) {
-                return to_gbnf(p.child);
+                return to_gbnf(p.child, permute_schema);
             } else if constexpr (std::is_same_v<T, common_peg_gbnf_parser>) {
                 return p.grammar;
             } else {
@@ -2224,7 +2224,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
 
         const auto & parser = parsers_.at(rule_id);
         if (auto rule = std::get_if<common_peg_rule_parser>(&parser)) {
-            builder.add_rule(rule->name, to_gbnf(rule->child));
+            builder.add_rule(rule->name, to_gbnf(rule->child, false));
         }
     }
 
@@ -2234,7 +2234,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
         std::vector<std::string> rests;
         for (const auto * rule : trigger_rules) {
             auto value = (int32_t) rests.size();
-            rests.push_back(builder.add_rule(rule->name + "-rest", to_gbnf(rule->rest)));
+            rests.push_back(builder.add_rule(rule->name + "-rest", to_gbnf(rule->rest, false)));
             for (size_t end : insert_delimiter(starts, *this, rule->start)) {
                 auto owner = starts.mark(end, value);
                 if (owner != value) {
@@ -2251,7 +2251,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
         }
         builder.add_rule("root", string_join(trigger_names, " | "));
     } else if (root_ != COMMON_PEG_INVALID_PARSER_ID) {
-        builder.add_rule("root", to_gbnf(root_));
+        builder.add_rule("root", to_gbnf(root_, false));
     }
 }
 

@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 
+#include "chat-peg-parser.h"
 #include "json-schema-to-grammar.h"
 
 #include "../src/unicode.h"
@@ -1112,6 +1113,73 @@ static void test_custom_root_symbol_check() {
     fprintf(stderr, "  ✅︎ Passed\n");
 }
 
+static void test_tool_argument_order() {
+    auto grammar = [](const json & schema, bool tool) {
+        auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            auto value = p.schema(p.json(), "parameters", schema);
+            return tool ? p.tool_args(value) : p.content(value);
+        });
+        return build_grammar([&](const common_grammar_builder & builder) { parser.build_grammar(builder); });
+    };
+
+    auto schema = json::parse(R"({
+        "type": "object",
+        "properties": {
+            "arguments": {"type": "object"},
+            "tool_name": {"type": "string"},
+            "toolset_name": {"type": "string"}
+        },
+        "required": ["tool_name"]
+    })");
+    const std::string early = R"({"tool_name":"run","arguments":{"path":"file"},"toolset_name":"editor"})";
+    const std::string late  = R"({"tool_name":"run","toolset_name":"editor","arguments":{"path":"file"}})";
+    test_grammar("optional tool arguments in either order", grammar(schema, true), {
+        early, late, R"({"tool_name":"list"})", R"({"toolset_name":"editor","tool_name":"list"})",
+    }, {
+        R"({})", R"({"arguments":{}})", R"({"tool_name":"run","tool_name":"list"})",
+        R"({"tool_name":"run","arguments":{},"arguments":{}})", R"({"tool_name":"run","arguments":1})",
+        R"({"tool_name":"run","unknown":true})", R"({"tool_name":"run",})",
+    });
+    test_grammar("response format keeps its order", grammar(schema, false), {early}, {late});
+
+    schema["additionalProperties"] = true;
+    test_grammar("open tools keep additional properties", grammar(schema, true), {
+        early, R"({"tool_name":"run","extra":true})",
+    }, {late});
+
+    schema["additionalProperties"] = false;
+    schema["properties"]["arguments"] = json::parse(R"({
+        "type":"object", "properties":{"path":{"type":"string"},"mode":{"enum":["read","write"]}},
+        "required":["path"], "additionalProperties":false
+    })");
+    for (const char * key : {"a", "b", "c"}) {
+        schema["properties"][key] = {{"type", "boolean"}};
+    }
+    test_grammar("six keys and nested constraints", grammar(schema, true), {
+        R"({"c":true,"b":true,"a":false,"toolset_name":"editor","tool_name":"run","arguments":{"mode":"read","path":"file"}})",
+    }, {
+        R"({"tool_name":"run","arguments":{"mode":"read"}})",
+        R"({"tool_name":"run","arguments":{"path":"file","mode":"bad"}})",
+    });
+    schema["properties"]["d"] = {{"type", "boolean"}};
+    test_grammar("seven keys keep the ordered grammar", grammar(schema, true), {early}, {late});
+
+    const auto referenced = json::parse(R"({
+        "$defs":{"pair":{"type":"object","properties":{"x":{"type":"boolean"},"y":{"type":"boolean"}}}},
+        "anyOf":[{"$ref":"#/$defs/pair"},{"type":"null"}]
+    })");
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        return p.tool_arg_json_value(p.schema(p.json(), "arg", referenced)) + p.literal("|") +
+               p.content(p.schema(p.json(), "response", referenced));
+    });
+    auto both = build_grammar([&](const common_grammar_builder & builder) { parser.build_grammar(builder); });
+    test_grammar("only the tool can reorder a shared reference", both, {
+        R"({"y":true,"x":false}|{"x":true,"y":false})", "{}|null", "null|{}",
+    }, {
+        R"({}|{"y":true,"x":false})", R"({"y":false,"x":1}|{})",
+    });
+}
+
 static void test_json_schema() {
     // Note that this is similar to the regular grammar tests,
     //  but we convert each json schema to a grammar before parsing.
@@ -1712,6 +1780,7 @@ int main() {
     test_failure_missing_root_symbol();
     test_custom_root_symbol_check();
     test_json_schema();
+    test_tool_argument_order();
     fprintf(stdout, "All tests passed.\n");
     return 0;
 }

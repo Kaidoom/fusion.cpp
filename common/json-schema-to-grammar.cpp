@@ -359,6 +359,8 @@ class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
     bool _dotall;
+    bool _permute = false;
+    std::string _ref_prefix = "ref";
     std::map<std::string, std::string> _rules;
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
@@ -713,7 +715,7 @@ private:
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
         auto it = schema.ref.find('#');
         std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        std::string ref_name = "ref" + gbnf_format_rule_name(ref_fragment);
+        std::string ref_name = _ref_prefix + gbnf_format_rule_name(ref_fragment);
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(schema.ref) == _refs_being_resolved.end()) {
             if (!schema.target) {
                 _errors.push_back("Unresolved $ref " + schema.ref);
@@ -724,6 +726,47 @@ private:
             _refs_being_resolved.erase(schema.ref);
         }
         return ref_name;
+    }
+
+    std::string _build_permuted_object_rule(
+        const std::string & name,
+        const std::vector<std::string> & keys,
+        const std::unordered_set<std::string> & required,
+        const std::unordered_map<std::string, std::string> & rules)
+    {
+        const size_t all = (size_t(1) << keys.size()) - 1;
+        size_t mandatory = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (required.count(keys[i])) {
+                mandatory |= size_t(1) << i;
+            }
+        }
+
+        // Share each suffix across all orders that leave the same keys unused.
+        std::vector<std::string> tails(all + 1);
+        for (size_t left = 1; left <= all; ++left) {
+            std::string choices;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const size_t bit = size_t(1) << i;
+                if (left & bit) {
+                    if (!choices.empty()) {
+                        choices += " | ";
+                    }
+                    choices += rules.at(keys[i]) + tails[left ^ bit];
+                }
+            }
+
+            std::string part = left == all ? "" : "\",\" space ";
+            part += "( " + choices + " )";
+            if ((mandatory & left) == 0) {
+                part = "( " + part + " )?";
+            }
+            if (left != all) {
+                part = " " + _add_rule(name + "-left-" + std::to_string(left), part);
+            }
+            tails[left] = std::move(part);
+        }
+        return "\"{\" space " + tails[all] + " space \"}\"";
     }
 
     std::string _build_object_rule(
@@ -751,6 +794,10 @@ private:
                 optional_props.push_back(prop_name);
             }
             prop_names.push_back(prop_name);
+        }
+        if (_permute && !additional_properties && prop_kv_rule_names.size() == properties.size() &&
+            properties.size() > 1 && properties.size() <= COMMON_CHAT_MAX_PERMUTE) {
+            return _build_permuted_object_rule(name, prop_names, required, prop_kv_rule_names);
         }
         if (additional_properties) {
             std::string sub_name = name + (name.empty() ? "" : "-") + "additional";
@@ -847,7 +894,10 @@ public:
         _rules["space"] = SPACE_RULE;
     }
 
-    std::string add_schema(const std::string & name, const common_chat_schema & schema) {
+    std::string add_schema(const std::string & name, const common_chat_schema & schema, bool permute) {
+        _permute = permute;
+        // A tool and a response schema can use the same local reference with different rules.
+        _ref_prefix = permute ? gbnf_format_rule_name(name) + "-ref" : "ref";
         return visit(schema, name);
     }
 
@@ -1090,8 +1140,8 @@ std::string build_grammar(const std::function<void(const common_grammar_builder 
         /* .add_rule = */ [&](const std::string & name, const std::string & rule) {
             return converter._add_rule(name, rule);
         },
-        /* .add_schema = */ [&](const std::string & name, const common_chat_schema & schema) {
-            return converter.add_schema(name == "root" ? "" : name, schema);
+        /* .add_schema_impl = */ [&](const std::string & name, const common_chat_schema & schema, bool permute) {
+            return converter.add_schema(name == "root" ? "" : name, schema, permute);
         },
     };
     cb(builder);

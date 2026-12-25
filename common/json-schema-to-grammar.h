@@ -11,7 +11,11 @@ std::string json_schema_to_grammar(const common_chat_schema_document & schema);
 
 struct common_grammar_builder {
     std::function<std::string(const std::string &, const std::string &)>    add_rule;
-    std::function<std::string(const std::string &, const common_chat_schema &)> add_schema;
+    std::function<std::string(const std::string &, const common_chat_schema &, bool)> add_schema_impl;
+
+    std::string add_schema(const std::string & name, const common_chat_schema & schema, bool permute = false) const {
+        return add_schema_impl(name, schema, permute);
+    }
 };
 
 struct common_grammar_options {

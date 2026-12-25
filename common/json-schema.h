@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+// A permutation grammar needs one state per subset of fields.
+constexpr size_t COMMON_CHAT_MAX_PERMUTE = 6;
+
 // JSON schema, covering the subset that json_schema_to_grammar() can convert.
 
 struct common_chat_schema {

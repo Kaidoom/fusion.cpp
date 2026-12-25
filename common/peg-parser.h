@@ -341,6 +341,7 @@ struct common_peg_atomic_parser {
 struct common_peg_tag_parser {
     common_peg_parser_id child;
     std::string tag;
+    bool permute_schema = false;
 };
 
 struct common_peg_gbnf_parser {
@@ -611,7 +612,9 @@ class common_peg_parser_builder {
 
     // Tags create nodes in the generated AST for semantic purposes.
     // Unlike rules, you can tag multiple nodes with the same tag.
-    common_peg_parser tag(const std::string & tag, const common_peg_parser & p) { return add(common_peg_tag_parser{p.id(), tag}); }
+    common_peg_parser tag(const std::string & tag, const common_peg_parser & p, bool permute_schema = false) {
+        return add(common_peg_tag_parser{p.id(), tag, permute_schema});
+    }
 
     // Wraps a child parser but emits a custom GBNF grammar string instead of
     // the child's grammar. Parsing delegates entirely to the child.
