@@ -6,6 +6,40 @@
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int TOP_K_MASK_TILE  = 8192;
+static constexpr int TOP_K_MASK_PICKS = 2048;
+
+// Each block clears a disjoint tile, then restores only the picks inside it.
+static __global__ void top_k_mask_decode(
+        const half * mask, const int32_t * ids, half * dst, int n_kv) {
+    ggml_cuda_pdl_lc();
+
+    const int begin = blockIdx.x * TOP_K_MASK_TILE;
+    const int end   = min(begin + TOP_K_MASK_TILE, n_kv);
+    const int row   = blockIdx.y;
+    mask += row * n_kv;
+    dst  += row * n_kv;
+    ids  += row * TOP_K_MASK_PICKS;
+
+    ggml_cuda_pdl_sync();
+
+    constexpr int nv = sizeof(uint4)/sizeof(half);
+    constexpr uint32_t ninf2 = 0xfc00fc00u; // two FP16 negative infinities
+    for (int i = begin/nv + threadIdx.x; i < end/nv; i += blockDim.x) {
+        ((uint4 *) dst)[i] = make_uint4(ninf2, ninf2, ninf2, ninf2);
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < TOP_K_MASK_PICKS; i += blockDim.x) {
+        const int col = ids[i];
+        if (col >= begin && col < end) {
+            dst[col] = mask[col];
+        }
+    }
+}
+#endif
+
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
 template <typename T>
 static __global__ void top_k_mask_kernel(
@@ -102,6 +136,21 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const bool vec = (n_kv*sizeof(T)) % sizeof(int4) == 0 &&
         dst->nb[1] % sizeof(int4) == 0 && dst->nb[2] % sizeof(int4) == 0 && dst->nb[3] % sizeof(int4) == 0 &&
         (uintptr_t) dst->data % sizeof(int4) == 0;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Bound the number of blocks that scan the pick list for a single decode row.
+    if (dst->type == GGML_TYPE_F16 && vec && !score && !blocks && !extra && ggml_nrows(dst) <= 2 &&
+            top_k->ne[0] == TOP_K_MASK_PICKS && n_kv >= TOP_K_MASK_TILE && n_kv <= 128*TOP_K_MASK_TILE &&
+            ggml_are_same_shape(mask, dst) && ggml_is_contiguous(mask) && ggml_is_contiguous(top_k) &&
+            ggml_is_contiguous(dst) && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+        const dim3 grid((n_kv + TOP_K_MASK_TILE - 1)/TOP_K_MASK_TILE, ggml_nrows(dst), 1);
+        const dim3 block(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+        ggml_cuda_kernel_launch(top_k_mask_decode, params,
+                (const half *) mask->data, (const int32_t *) top_k->data, (half *) dst->data, (int) n_kv);
+        return;
+    }
+#endif
 
     const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
 

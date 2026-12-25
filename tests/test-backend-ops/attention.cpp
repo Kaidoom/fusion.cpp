@@ -1292,6 +1292,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 16, 0, false, 32));
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 64, 0, false, 7, 1, 3));
         test_cases.emplace_back(new test_top_k_mask(type, 4096, 0, 0, 2048, 0, false, 5));
+        // Long DSA rows, a partial tile, a broadcast mask and the unaligned fallback.
+        test_cases.emplace_back(new test_top_k_mask(type, 262144, 0, 0, 2048, 0, false, 1));
+        test_cases.emplace_back(new test_top_k_mask(type, 32776, 0, 0, 2048, 0, false, 2));
+        test_cases.emplace_back(new test_top_k_mask(type, 16384, 0, 0, 2048, 0, false, 2, 1, 1, false, true));
+        test_cases.emplace_back(new test_top_k_mask(type, 16387, 0, 0, 2048, 0, false, 2));
         // one row, no blocks, fewer than 128 picks: no read past the pick list
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 0, 0, 16, 3, false, 1));
         test_cases.emplace_back(new test_top_k_mask(type, 256, 0, 0, 40, 0, true, 1));
