@@ -46,6 +46,17 @@ static bool test_qwen4_layouts() {
             return false;
         }
     }
+    gate.type = up.type = down.type = GGML_TYPE_Q8_0;
+    if (!llama_moe_qwen4_layout(pool)) {
+        return false;
+    }
+    for (auto * tensor : pool) {
+        tensor->type = GGML_TYPE_Q4_K;
+        if (llama_moe_qwen4_layout(pool)) {
+            return false;
+        }
+        tensor->type = GGML_TYPE_Q8_0;
+    }
     gate.type = up.type = GGML_TYPE_IQ4_XS;
     down.type = GGML_TYPE_Q4_K;
     if (llama_moe_qwen4_layout({ &gate, &down })) {
@@ -242,7 +253,7 @@ int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
             !test_nano_cost() || !test_quota(10, 512, 3264*1024, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
-            !test_quota(8, 256, 856*1024) || !test_layer_budget()) {
+            !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
     }

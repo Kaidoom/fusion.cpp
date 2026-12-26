@@ -24,6 +24,8 @@ inline bool llama_moe_qwen4_layout(const std::vector<ggml_tensor *> & experts) {
     }
 
     switch (gate->type) {
+        case GGML_TYPE_Q8_0:
+            return down->type == GGML_TYPE_Q8_0;
         case GGML_TYPE_Q2_K:
             return down->type == GGML_TYPE_IQ4_XS;
         case GGML_TYPE_Q3_K:
