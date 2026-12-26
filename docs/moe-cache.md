@@ -67,6 +67,24 @@ FlashNext uses the fast path by default for 2,560 values per row, ten routes per
 
 Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
 
+### Sharing the GPU budget with Nano MTP
+
+On a single discrete CUDA GPU, the server can keep part of a separate Nano MXFP4 draft's experts in VRAM. This example uses one slot and one MTP proposal per round.
+
+```sh
+LLAMA_MTP_SHARE=1 LLAMA_NANO_MTP_CACHE_MIB=820 \
+    llama-server -m "$TARGET" --model-draft "$DRAFT" --spec-type draft-mtp \
+    --spec-draft-n-max 1 --spec-draft-ngl all --spec-draft-cpu-moe \
+    --parallel 1 --gpu-layers all --cpu-moe --load-mode none \
+    --moe-cache-fit --fit off --fit-target 1280
+```
+
+The CPU holds all 1,632 MiB of draft expert weights. The draft has its own cache of recently and frequently used experts. A miss copies an expert to the GPU for computation. The target's CPU miss share and prefill workspace remain independent.
+
+Automatic fitting deducts the requested draft budget before sizing the target cache. At 820 MiB the draft can cache 256 of its 512 experts. Increase `--fit-target` to leave more memory free. A different target cache size can change expert placement and sampled responses.
+
+Use a whole number from 36 through 1631 MiB. The server needs enough space for both caches. Check the startup log for the fitted target and draft budgets. Fixed cache sizes, cache tracing, tensor checks and unsupported layouts bypass the split. With `--spec-draft-cpu-moe` alone, draft experts remain on the CPU. Remove both that flag and `LLAMA_NANO_MTP_CACHE_MIB` to restore the GPU-resident draft.
+
 ### Fitting a DFlash2 draft
 
 For a DFlash2 draft attached to a target, Fusion sizes the output projection for one anchor plus the maximum proposals per sequence. A large feature injection still uses the configured draft microbatch. During workspace planning, Fusion selects the needed rows before the final normalization and skips the selector for batches larger than the trained blocks. Actual draft blocks keep the complete selector lattice, including when no logits are requested.

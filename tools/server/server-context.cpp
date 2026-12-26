@@ -1492,6 +1492,10 @@ private:
 
             {
                 common_params params_dft = common_base_params_to_speculative(params_base);
+                if (preloaded_mtp.expert_cache_size) {
+                    params_dft.moe_cache_size = preloaded_mtp.expert_cache_size;
+                    params_dft.moe_cache_cpu_share = 0.0f;
+                }
 
                 // progress callback
                 params_dft.load_progress_callback           = load_progress_callback;

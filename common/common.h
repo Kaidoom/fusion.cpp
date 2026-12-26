@@ -1052,6 +1052,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 // The server takes this model when it initializes the draft context.
 struct common_mtp_preload {
     llama_model_ptr model;
+    size_t expert_cache_size = 0;
     llama_progress_callback progress = nullptr;
     void * progress_data = nullptr;
 };

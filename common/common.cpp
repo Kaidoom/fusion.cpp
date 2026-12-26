@@ -1675,6 +1675,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 common_init_result::common_init_result(common_params & params, bool model_only, common_mtp_preload * preload_mtp) :
     pimpl(new impl{}) {
     common_mtp_fit mtp;
+    if (preload_mtp) {
+        preload_mtp->expert_cache_size = 0;
+    }
     const char * share = std::getenv("LLAMA_MTP_SHARE");
     const bool fit_mtp = !model_only && preload_mtp && share && strcmp(share, "1") == 0;
     common_moe_cache_fit(params, fit_mtp ? &mtp : nullptr);
@@ -1814,7 +1817,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         ggml_backend_dev_memory(mtp.device, &free, &total);
         const size_t base = cparams.moe_cache_size;
         constexpr size_t MiB = 1024*1024;
-        const size_t fitted = common_mtp_cache_size(base, shared, free, mtp.reserved, mtp.experts);
+        size_t fitted = common_mtp_cache_size(base, shared, free, mtp.reserved, mtp.experts);
+        const char * partial = std::getenv("LLAMA_NANO_MTP_CACHE_MIB");
+        if (partial && std::strcmp(partial, "0") != 0) {
+            const auto * head = preload_mtp->model.get();
+            const bool eligible = free && params.n_parallel == 1 && !std::getenv("LLAMA_MOE_CACHE_TRACE") &&
+                    llama_model_n_layer_nextn(head) == 1 && llama_model_n_expert(head) == 512;
+            const size_t host = eligible ? llama_model_host_expert_size(head) : 0;
+            preload_mtp->expert_cache_size = common_nano_mtp_cache(partial, host, fitted);
+            if (preload_mtp->expert_cache_size) {
+                fitted -= preload_mtp->expert_cache_size;
+                LOG_INF("%s: reserving %zu MiB for the Nano MTP expert cache\n", __func__, preload_mtp->expert_cache_size/MiB);
+            } else {
+                LOG_WRN("%s: no MTP cache, check --spec-draft-cpu-moe, the MXFP4 head and the requested budget\n", __func__);
+            }
+        }
         if (fitted != base) {
             cparams.moe_cache_size = fitted/MiB*MiB;
         }
@@ -1822,7 +1839,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 __func__, base/MiB, cparams.moe_cache_size/MiB, shared/MiB, free/MiB, mtp.reserved/MiB, common_mtp_cache_guard/MiB);
     }
 
-    if (mtp.device) {
+    if (preload_mtp && preload_mtp->expert_cache_size) {
+        LOG_INF("%s: fitted %zu MiB for target experts and %zu MiB for draft experts\n",
+                __func__, cparams.moe_cache_size/(1024*1024), preload_mtp->expert_cache_size/(1024*1024));
+    } else if (mtp.device) {
         common_log_moe_cache_fit(params, cparams.moe_cache_size, mtp.placement_user);
     }
 

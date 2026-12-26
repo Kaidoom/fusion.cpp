@@ -1289,11 +1289,14 @@ struct llama_moe_cache::impl {
             }
             cpu_share = 0.0f;
         } else {
-            // Find the largest ubatch that no device offloads from the host experts.
+            // The separate MTP layer cannot split its bank. Keep the device lookup available for it.
+            const bool draft_only = model.arch == LLM_ARCH_NEMOCHONK && groups.size() == 1 &&
+                    groups.front().layers.size() == 1 && groups.front().layers.front() >= n_layer_main;
             const char * borrow = getenv("LLAMA_MOE_BORROW");
-            if (borrow && atoi(borrow) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE")) {
+            if (!draft_only && borrow && atoi(borrow) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE")) {
                 borrow_n_tokens = (uint32_t) max_in_graph;
             }
+            // Find the largest ubatch that no device offloads from the host experts.
             while (borrow_n_tokens > 0 && offloads(borrow_n_tokens)) {
                 borrow_n_tokens--;
             }

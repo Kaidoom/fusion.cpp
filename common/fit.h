@@ -4,6 +4,8 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -116,6 +118,29 @@ common_device_memory_data_vec common_get_device_memory_data(
 
 // Allow for CUDA graphs, temporary allocations and changes in desktop usage after measuring the contexts.
 constexpr size_t common_mtp_cache_guard = 288u*1024*1024;
+
+// The MXFP4 MTP layer has 512 experts of 3264 KiB each.
+inline size_t common_nano_mtp_cache(const char * value, size_t host_bytes, size_t budget) {
+    constexpr size_t MiB = 1024*1024;
+    constexpr size_t expert = 3264*1024;
+    constexpr size_t draft_min = (10 + 1)*expert;
+    constexpr size_t target_min = (8*10 + 1)*expert + MiB;
+    if (!value || host_bytes != 512*expert) {
+        return 0;
+    }
+    size_t mib = 0;
+    const char * end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || mib >= host_bytes/MiB) {
+        return 0;
+    }
+    const size_t bytes = mib*MiB;
+    // Include the guard slot for each bank. The target can select up to eight rows of ten routes.
+    if (bytes < draft_min || budget < bytes + target_min) {
+        return 0;
+    }
+    return bytes;
+}
 
 inline size_t common_mtp_cache_size(size_t base, size_t shared, size_t free, size_t reserved, size_t experts) {
     if (!base || !free || base > experts) {

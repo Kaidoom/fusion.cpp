@@ -11,6 +11,21 @@ int main() {
     constexpr size_t experts = 2048*MiB;
     constexpr size_t full = floor + base + shared;
 
+    constexpr size_t head = 1632*MiB;
+    constexpr size_t target_min = 81*3264*1024 + MiB;
+    GGML_ASSERT(common_nano_mtp_cache("36", head, full) == 36*MiB);
+    GGML_ASSERT(common_nano_mtp_cache("1631", head, full) == 1631*MiB);
+    GGML_ASSERT(common_nano_mtp_cache("820", head, 820*MiB + target_min) == 820*MiB);
+    GGML_ASSERT(common_nano_mtp_cache("820", head, 820*MiB + target_min - 1) == 0);
+    GGML_ASSERT(common_nano_mtp_cache("820", head, full) == 820*MiB);
+    GGML_ASSERT(common_nano_mtp_cache("820", head, 820*MiB) == 0);
+    GGML_ASSERT(common_nano_mtp_cache("820", 0, full) == 0);
+    GGML_ASSERT(common_nano_mtp_cache("820", head - MiB, full) == 0);
+    GGML_ASSERT(common_nano_mtp_cache(nullptr, head, full) == 0);
+    for (const char * invalid : { "", "0", "-1", "35", "1632", "820mb", "18446744073709551616" }) {
+        GGML_ASSERT(common_nano_mtp_cache(invalid, head, full) == 0);
+    }
+
     GGML_ASSERT(common_mtp_cache_size(base, 0, full, reserve, experts) == base);
     GGML_ASSERT(common_mtp_cache_size(base, 0, floor + base - MiB, reserve, experts) == base - MiB);
     GGML_ASSERT(common_mtp_cache_size(0, shared, full, reserve, experts) == 0);
