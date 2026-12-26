@@ -4256,6 +4256,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (int routes : {0, 1, 3, 10}) {
             test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, routes <= 1 ? 1 : 2, routes, GGML_TYPE_F32, 768));
         }
+        for (int routes : {0, 1, 3, 8}) {
+            test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, routes <= 1 ? 1 : 4, routes, GGML_TYPE_F32, 2048));
+        }
         for (ggml_type gate : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0}) {
             const auto down = gate == GGML_TYPE_Q2_0 || gate == GGML_TYPE_IQ3_XXS ? GGML_TYPE_Q2_0 : GGML_TYPE_IQ4_NL;
             test_cases.emplace_back(new test_sparse_ffn(gate, down, 3, 3, GGML_TYPE_F32, 2560));

@@ -4734,6 +4734,46 @@ static inline void sparse_iq4_nl_impl(DOT_PARAMS, bool single) {
     *r       = hsum_float_8(_mm256_add_ps(a, b));
 }
 
+// Each CUDA lane computes eight products. A single token uses four warps per row.
+static inline void sparse_q8_0_impl(DOT_PARAMS, bool single) {
+    DOT_UNUSED;
+    const block_q8_0 * x = vx;
+    const sparse_q8 * y = vy;
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc[4][2] = { 0 };
+    for (int i = 0; i < n/QK_K; ++i) {
+        const block_q8_0 * b = x + 8*i;
+        const __m128i dx = _mm_setr_epi16(b[0].d, b[1].d, b[2].d, b[3].d, b[4].d, b[5].d, b[6].d, b[7].d);
+        const __m256 scale = _mm256_mul_ps(_mm256_cvtph_ps(dx), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) y[i].d)));
+        for (int j = 0; j < 2; ++j) {
+            __m512i dot[2];
+            for (int k = 0; k < 2; ++k) {
+                const int l = 4*j + 2*k;
+                const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) b[l].qs)),
+                                                      _mm256_loadu_si256((const __m256i *) b[l+1].qs), 1);
+                const __m512i a = _mm512_loadu_si512(y[i].qs + 32*l);
+                const __m512i v = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(w), _mm512_setzero_si512(), a);
+                dot[k] = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), v);
+            }
+            const __m512i sums = _mm512_add_epi32(_mm512_permutex2var_epi32(dot[0], even, dot[1]),
+                                                  _mm512_permutex2var_epi32(dot[0], odd, dot[1]));
+            const __m512 d = _mm512_permutexvar_ps(_mm512_add_epi32(idx, _mm512_set1_epi32(4*j)), _mm512_castps256_ps512(scale));
+            const int warp = single ? i % 4 : 0;
+            acc[warp][j] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(sums), acc[warp][j]);
+        }
+    }
+    if (single) {
+        for (int i = 1; i < 4; ++i) {
+            acc[0][0] = _mm512_add_ps(acc[0][0], acc[i][0]);
+            acc[0][1] = _mm512_add_ps(acc[0][1], acc[i][1]);
+        }
+    }
+    const __m512 t = _mm512_add_ps(acc[0][0], acc[0][1]);
+    *r = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(t), _mm512_extractf32x8_ps(t, 1)));
+}
+
 // Two adjacent MXFP4 blocks occupy the two halves of the accumulator, as in the AVX2 dot product.
 static void sparse_mxfp4(DOT_PARAMS) {
     DOT_UNUSED;
@@ -4776,6 +4816,7 @@ SPARSE_VARIANTS(sparse_iq4_nl)
 SPARSE_VARIANTS(sparse_q2_0)
 SPARSE_VARIANTS(sparse_q2_k)
 SPARSE_VARIANTS(sparse_q3_k)
+SPARSE_VARIANTS(sparse_q8_0)
 #    undef SPARSE_VARIANTS
 
 ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
@@ -4800,6 +4841,8 @@ ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
             return tokens == 1 ? sparse_q3_k_one : sparse_q3_k_many;
         case GGML_TYPE_Q4_K:
             return sparse_q4_k;
+        case GGML_TYPE_Q8_0:
+            return tokens == 1 ? sparse_q8_0_one : sparse_q8_0_many;
         default:
             GGML_ABORT("unsupported sparse MMVQ type");
     }

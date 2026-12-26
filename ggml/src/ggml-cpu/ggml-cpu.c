@@ -3301,12 +3301,13 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     const bool flash = ggml_cpu_sparse_mmvq && gate->ne[0] == 2560 && gate->ne[1] == 640 &&
                        down->ne[0] == 640 && down->ne[1] == 2560 &&
                        (original || (gate->type == GGML_TYPE_Q2_0 && flash_down));
-    // These seven Qwen4 layouts also need the packed 32-element scales for the down projection.
+    // Qwen4 also needs the packed 32-element scales for the down projection.
+    const bool qwen_k = (gate->type == GGML_TYPE_Q2_K || gate->type == GGML_TYPE_Q3_K ||
+                         gate->type == GGML_TYPE_Q4_K || gate->type == GGML_TYPE_IQ4_XS) &&
+                        (down->type == GGML_TYPE_IQ4_XS || (down->type == GGML_TYPE_Q4_K && gate->type != GGML_TYPE_Q2_K));
+    const bool qwen_q8 = gate->type == GGML_TYPE_Q8_0 && down->type == GGML_TYPE_Q8_0;
     const bool qwen = ggml_cpu_sparse_mmvq && gate->ne[0] == 2048 && gate->ne[1] == 512 &&
-                      down->ne[0] == 512 && down->ne[1] == 2048 &&
-                      (gate->type == GGML_TYPE_Q2_K || gate->type == GGML_TYPE_Q3_K ||
-                       gate->type == GGML_TYPE_Q4_K || gate->type == GGML_TYPE_IQ4_XS) &&
-                      (down->type == GGML_TYPE_IQ4_XS || (down->type == GGML_TYPE_Q4_K && gate->type != GGML_TYPE_Q2_K));
+                      down->ne[0] == 512 && down->ne[1] == 2048 && (qwen_k || qwen_q8);
     const bool mmvq = flash || qwen;
 #else
     const bool mmvq = false;

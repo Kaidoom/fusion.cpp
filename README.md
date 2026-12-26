@@ -116,6 +116,8 @@ For Nano on a single discrete CUDA GPU, the server can use verified output-head 
 
 For Qwen4-35B-A3B RCO Q4_K_S, mode 2 covers Q2_K, Q3_K, Q4_K and IQ4_XS gate/up weights with IQ4_XS down weights, plus the last three gate/up types with Q4_K down weights. On a 16 GiB RTX 4080, try a GPU-resident input embedding, a CPU miss share of 0.90, a 1,728 MiB fit target and up to three draft tokens. Set `LLAMA_MOE_ELASTIC=1 LLAMA_MOE_STAGED=1 LLAMA_MOE_BORROW=1` to let the cache use idle memory at short contexts. Compare against `--moe-cache-cpu-share 0` to measure the cost of running every expert on the GPU.
 
+For Qwen4-35B-A3B with Q8_0 routed experts, the same balancing and upload options work with `GGML_CPU_SPARSE_FFN=2` on Zen 5. Try `--override-tensor '^token_embd\.weight=CPU'` with automatic MoE cache fitting to make more GPU memory available for experts. This moves the input embedding only. See the [supported layouts](docs/moe-cache.md#balancing-qwen4-35b-a3b-cache-misses).
+
 ## Measurements
 
 We tested on an RTX 4080 16 GB, Ryzen 9 9900X and 128 GB of DDR5, using Linux, CUDA 13.5, GCC 16 and a Release build targeting SM 89. Both models used GSQ-RCO IQ3_S weights, Q8 K/V and probabilistic DFlash2 with Q4 K/V. The table shows mean **decode** speed for a single request at a time.
