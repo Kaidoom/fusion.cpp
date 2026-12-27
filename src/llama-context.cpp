@@ -1038,9 +1038,10 @@ void llama_context::ensure_kv_capacity(uint32_t incoming) {
     auto next_params = cparams;
     const char * staged = getenv("LLAMA_MOE_STAGED");
     if (staged && atoi(staged) == 1) {
-        const bool long_nano = model.arch == LLM_ARCH_NEMOCHONK && cparams.n_ctx_seq > 262144;
-        const uint32_t last = long_nano ? 262144 : 65536;
-        for (uint32_t cells = 65536; cells <= last && cells < cparams.n_ctx_seq; cells *= 2) {
+        // Nano can keep lending idle KV and prefill space to experts through 192K.
+        constexpr uint32_t step = 65536;
+        const uint32_t last = model.arch == LLM_ARCH_NEMOCHONK ? 4*step : step;
+        for (uint32_t cells = step; cells <= last && cells < cparams.n_ctx_seq; cells += step) {
             if (cells > elastic_cells && incoming <= cells - used) {
                 next_params.n_ctx_seq = cells;
                 break;
