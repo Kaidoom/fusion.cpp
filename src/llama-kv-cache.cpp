@@ -1263,22 +1263,36 @@ void llama_kv_cache::copy_prefix(const llama_kv_cache & src) {
     v_cells[0].set(0, src.v_cells[0]);
 
     // Keep every cell at its original index, including pooled indexer keys.
-    std::vector<uint8_t> buf;
-    auto copy = [&](ggml_tensor * dst, const ggml_tensor * from) {
+    // Views of the old extent let the backend copy the prefix without staging it in host RAM.
+    if (layers.empty()) {
+        return;
+    }
+    ggml_context_ptr views { ggml_init({ 2*layers.size()*ggml_tensor_overhead(), nullptr, true }) };
+    if (!views) {
+        throw std::runtime_error("cannot allocate KV prefix views");
+    }
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *> dsts;
+    auto add = [&](ggml_tensor * dst, const ggml_tensor * from) {
         if (!from && !dst) {
             return;
         }
-        if (!from || !dst || dst->type != from->type || dst->nb[1] != from->nb[1] || ggml_nbytes(dst) < ggml_nbytes(from)) {
+        if (!from || !dst || dst->type != from->type || dst->ne[0] != from->ne[0] ||
+                dst->nb[1] != from->nb[1] || ggml_nbytes(dst) < ggml_nbytes(from)) {
             throw std::runtime_error("incompatible KV tensor layout");
         }
-        buf.resize(ggml_nbytes(from));
-        ggml_backend_tensor_get(from, buf.data(), 0, buf.size());
-        ggml_backend_tensor_set(dst, buf.data(), 0, buf.size());
+        auto * prefix = ggml_view_2d(views.get(), dst, from->ne[0], from->ne[1], dst->nb[1], 0);
+        if (ggml_backend_view_init(prefix) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("cannot initialize KV prefix view");
+        }
+        srcs.push_back(from);
+        dsts.push_back(prefix);
     };
     for (size_t i = 0; i < layers.size(); ++i) {
-        copy(layers[i].k, src.layers[i].k);
-        copy(layers[i].v, src.layers[i].v);
+        add(layers[i].k, src.layers[i].k);
+        add(layers[i].v, src.layers[i].v);
     }
+    ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
 }
 
 void llama_kv_cache::swap_storage(llama_kv_cache & src) noexcept {

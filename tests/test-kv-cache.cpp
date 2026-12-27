@@ -134,6 +134,39 @@ int main() {
         }
     }
 
+    // Growing a single stream copies every layer at its old stride and leaves the new rows alone.
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 2);
+        model->hparams.n_embd_head_k_full = 128;
+        model->hparams.n_embd_head_v_full = 128;
+        llama_kv_cache src(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        llama_kv_cache dst(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_F16,
+                false, false, true, 96, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        ggml_context_ptr ctx { ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }) };
+        std::vector<ggml_tensor *> buffers;
+        std::vector<std::vector<uint8_t>> expected;
+        for (int il = 0; il < 2; ++il) {
+            for (auto get : { &llama_kv_cache::get_k, &llama_kv_cache::get_v }) {
+                auto * from = (src.*get)(ctx.get(), il, src.get_size(), {})->view_src;
+                auto * to   = (dst.*get)(ctx.get(), il, dst.get_size(), {})->view_src;
+                buffers.push_back(to);
+                auto & data = expected.emplace_back(ggml_nbytes(to), 0xa5);
+                ggml_backend_tensor_set(to, data.data(), 0, data.size());
+                std::iota(data.begin(), data.begin() + ggml_nbytes(from), 17*il);
+                ggml_backend_tensor_set(from, data.data(), 0, ggml_nbytes(from));
+            }
+        }
+        dst.copy_prefix(src);
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            std::vector<uint8_t> actual(expected[i].size());
+            ggml_backend_tensor_get(buffers[i], actual.data(), 0, actual.size());
+            GGML_ASSERT(actual == expected[i]);
+        }
+    }
+
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
