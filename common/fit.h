@@ -142,6 +142,18 @@ inline size_t common_nano_mtp_cache(const char * value, size_t host_bytes, size_
     return bytes;
 }
 
+// Before loading the weights we cannot count on shared tensors to pay for either cache.
+inline int32_t common_moe_next_ubatch(int32_t current, int64_t budget, const char * partial, size_t draft_experts) {
+    if (current <= 128) {
+        return 0;
+    }
+    if (budget > 0 && (!common_nano_mtp_cache(partial, draft_experts, SIZE_MAX) ||
+                       common_nano_mtp_cache(partial, draft_experts, (size_t) budget))) {
+        return 0;
+    }
+    return std::max<int32_t>(128, current/2);
+}
+
 inline size_t common_mtp_cache_size(size_t base, size_t shared, size_t free, size_t reserved, size_t experts) {
     if (!base || !free || base > experts) {
         return base;

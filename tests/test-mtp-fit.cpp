@@ -21,6 +21,14 @@ int main() {
     GGML_ASSERT(common_nano_mtp_cache("820", head, 820*MiB) == 0);
     GGML_ASSERT(common_nano_mtp_cache("820", 0, full) == 0);
     GGML_ASSERT(common_nano_mtp_cache("820", head - MiB, full) == 0);
+    GGML_ASSERT(common_moe_next_ubatch(2048, -1, "820", head) == 1024);
+    GGML_ASSERT(common_moe_next_ubatch(1024, 820*MiB + target_min - 1, "820", head) == 512);
+    GGML_ASSERT(common_moe_next_ubatch(1024, 820*MiB + target_min, "820", head) == 0);
+    GGML_ASSERT(common_moe_next_ubatch(1024, 300*MiB, "820", 0) == 0);
+    GGML_ASSERT(common_moe_next_ubatch(1024, 300*MiB, nullptr, head) == 0);
+    GGML_ASSERT(common_moe_next_ubatch(200, 0, nullptr, 0) == 128);
+    GGML_ASSERT(common_moe_next_ubatch(128, 0, "820", head) == 0);
+    GGML_ASSERT(common_moe_next_ubatch(64, -1, nullptr, 0) == 0);
     GGML_ASSERT(common_nano_mtp_cache(nullptr, head, full) == 0);
     for (const char * invalid : { "", "0", "-1", "35", "1632", "820mb", "18446744073709551616" }) {
         GGML_ASSERT(common_nano_mtp_cache(invalid, head, full) == 0);

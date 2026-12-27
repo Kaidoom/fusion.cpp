@@ -1316,6 +1316,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        size_t draft_experts = 0;
     };
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
@@ -1349,6 +1350,10 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
                     n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                if (mtp && spec_mtp && has_draft && params.n_parallel == 1 && !params.fit_params &&
+                        !params.check_tensors && !std::getenv("LLAMA_MOE_CACHE_TRACE") && m.devs.size() == 1) {
+                    m.draft_experts = mem_dft.back().model_experts;
+                }
                 for (size_t j = 0; j < devs_dft.size(); j++) {
                     for (size_t i = 0; i < m.devs.size(); i++) {
                         if (devs_dft[j] == m.devs[i]) {
@@ -1435,6 +1440,8 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         return;
     }
 
+    const char * auto_ubatch = std::getenv("LLAMA_MOE_AUTO_UBATCH");
+    const bool can_reduce = auto_ubatch && std::strcmp(auto_ubatch, "1") == 0 && size_user == 0 && !params.embedding;
     std::string line_placement = "kept as given";
     if (!placement_user) {
         bool fits = true;
@@ -1459,7 +1466,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         params.moe_cache_size = 0;
         const bool ok = measure(m);
         params.moe_cache_size = size_user;
-        if (!ok || (room(m) <= 0 && size_user == 0)) {
+        if (!ok || (!can_reduce && room(m) <= 0 && size_user == 0)) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
@@ -1505,6 +1512,29 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
             compute += m.mem[i].compute;
         }
         line_ubatch = string_format("%d (%" PRId64 " MiB of compute buffers on the devices)", params.n_ubatch, compute/MiB);
+    }
+
+    if (can_reduce) {
+        const char * partial = std::getenv("LLAMA_NANO_MTP_CACHE_MIB");
+        const int32_t original = params.n_ubatch;
+        int32_t ub = std::min(original, params.n_batch);
+        while ((ub = common_moe_next_ubatch(ub, room(m) - 8*MiB, partial, m.draft_experts)) != 0) {
+            const int32_t previous = params.n_ubatch;
+            params.n_ubatch = ub;
+            measurement trial;
+            if (!measure(trial) || trial.devs != m.devs) {
+                params.n_ubatch = previous;
+                break;
+            }
+            if (room(trial) > room(m)) {
+                m = std::move(trial);
+            } else {
+                params.n_ubatch = previous;
+            }
+        }
+        if (params.n_ubatch != original) {
+            line_ubatch = string_format("%d (reduced from %d to fit the expert cache)", params.n_ubatch, original);
+        }
     }
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)

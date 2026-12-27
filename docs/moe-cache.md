@@ -85,6 +85,10 @@ Automatic fitting deducts the requested draft budget before sizing the target ca
 
 Use a whole number from 36 through 1631 MiB. The server needs enough space for both caches. Check the startup log for the fitted target and draft budgets. Fixed cache sizes, cache tracing, tensor checks and unsupported layouts bypass the split. With `--spec-draft-cpu-moe` alone, draft experts remain on the CPU. Remove both that flag and `LLAMA_NANO_MTP_CACHE_MIB` to restore the GPU-resident draft.
 
+For long contexts, set `LLAMA_MOE_AUTO_UBATCH=1` with `--moe-cache-fit` to allow smaller physical batches. A large prefill workspace can otherwise leave too little memory for the expert cache even on a short prompt. Fusion measures the full context and retries with half as many tokens per microbatch, down to 128. It stops when the estimated budget covers the cache and any requested Nano MXFP4 draft allocation. The estimate excludes potential savings from sharing weights until both models load. The server logs the selected `--ubatch-size` and the actual cache budgets separately.
+
+For example, try `--ctx-size 524288 --batch-size 2048 --ubatch-size 2048` with the settings above. A smaller microbatch can slow prefill and limit image tokens. It leaves the context size, logical batch and fit margin intact. A fixed positive `--moe-cache-mib` disables the reduction. Leave the variable unset to keep an explicit microbatch fixed. If no cache fits, the normal fallback still applies.
+
 ### Fitting a DFlash2 draft
 
 For a DFlash2 draft attached to a target, Fusion sizes the output projection for one anchor plus the maximum proposals per sequence. A large feature injection still uses the configured draft microbatch. During workspace planning, Fusion selects the needed rows before the final normalization and skips the selector for batches larger than the trained blocks. Actual draft blocks keep the complete selector lattice, including when no logits are requested.

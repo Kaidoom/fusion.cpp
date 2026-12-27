@@ -1249,6 +1249,7 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    int32_t moe_ubatch_limit = 0;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -1296,6 +1297,9 @@ private:
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
+            if (moe_ubatch_limit > 0) {
+                params_base.n_ubatch = moe_ubatch_limit;
+            }
             if (!load_model(params_base)) {
                 GGML_ABORT("failed to reload model after sleeping");
             }
@@ -1443,11 +1447,16 @@ private:
         common_mtp_preload preloaded_mtp;
         preloaded_mtp.progress      = load_progress_callback;
         preloaded_mtp.progress_data = &load_progress_spec;
+        const int32_t requested_ubatch = params_base.n_ubatch;
         llama_init = common_init_from_params(params_base, false, &preloaded_mtp);
+        moe_ubatch_limit = 0;
         if (preloaded_mtp.model) {
             // Recheck sharing and free VRAM on wake. The previous cache size may no longer fit.
             params_base.moe_cache_fit  = true;
             params_base.moe_cache_size = 0;
+            if (params_base.n_ubatch < requested_ubatch) {
+                moe_ubatch_limit = requested_ubatch;
+            }
         }
 
         model_tgt = llama_init->model();

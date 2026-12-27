@@ -1034,12 +1034,18 @@ void llama_context::ensure_kv_capacity(uint32_t incoming) {
     moe_retired = moe_host_stats();
     moe_cache.reset();
 
-    // Keep some expert capacity through medium contexts. A full state restore can skip this step.
+    // Keep room for experts as the prompt grows. A state restore can skip stages.
     auto next_params = cparams;
-    constexpr uint32_t middle = 65536;
     const char * staged = getenv("LLAMA_MOE_STAGED");
-    if (staged && atoi(staged) == 1 && elastic_cells < middle && cparams.n_ctx_seq > middle && incoming <= middle - used) {
-        next_params.n_ctx_seq = middle;
+    if (staged && atoi(staged) == 1) {
+        const bool long_nano = model.arch == LLM_ARCH_NEMOCHONK && cparams.n_ctx_seq > 262144;
+        const uint32_t last = long_nano ? 262144 : 65536;
+        for (uint32_t cells = 65536; cells <= last && cells < cparams.n_ctx_seq; cells *= 2) {
+            if (cells > elastic_cells && incoming <= cells - used) {
+                next_params.n_ctx_seq = cells;
+                break;
+            }
+        }
     }
 
     // Replace both stores together. The recurrent state and pool layout stay in place.
