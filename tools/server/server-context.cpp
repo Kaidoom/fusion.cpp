@@ -1380,6 +1380,18 @@ private:
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
+        // A single slot cannot use KV beyond n_ctx_slot(). Avoid reserving it before fitting both models.
+        // Metadata overrides can change the training limit seen by the loader.
+        if (params_base.moe_cache_fit && params_base.n_parallel == 1 && params_base.n_ctx > 0 &&
+                params_base.kv_overrides.empty() && !params_base.model.path.empty()) {
+            const uint32_t limit = common_get_gguf_info(params_base.model.path).n_ctx_train;
+            if (limit > 0 && (uint32_t) params_base.n_ctx > limit) {
+                SRV_WRN("requested context %d exceeds the single-slot training limit, fitting %u tokens instead\n",
+                        params_base.n_ctx, limit);
+                params_base.n_ctx = (int32_t) limit;
+            }
+        }
+
         std::string & mmproj_path = params_base.mmproj.path;
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
