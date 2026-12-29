@@ -4269,6 +4269,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 test_cases.emplace_back(new test_sparse_ffn(gate, GGML_TYPE_Q4_K, 1, 3, GGML_TYPE_F32, 2048));
             }
         }
+        for (int tokens : {1, 4}) {
+            test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, tokens, 3, GGML_TYPE_F32, 2048));
+            for (ggml_type gate : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+                test_cases.emplace_back(new test_sparse_ffn(gate, GGML_TYPE_Q6_K, tokens, 3, GGML_TYPE_F32, 2048));
+            }
+        }
     }
 
 

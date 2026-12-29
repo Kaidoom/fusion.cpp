@@ -4634,15 +4634,19 @@ static inline __m512i sparse_pair16(__m512i a, __m512i b) {
                             _mm512_shuffle_i32x4(a, b, _MM_SHUFFLE(3, 1, 3, 1)));
 }
 
-// Each Q4_K block contributes 16 lanes. Apply the scale and minimum after the two nibble planes are accumulated.
-static void sparse_q4_k(DOT_PARAMS) {
+// Q4_K and Q5_K share the same scales and lane order. Q5_K adds one bit per weight.
+static inline void sparse_q45_k(DOT_PARAMS, bool q5) {
     DOT_UNUSED;
-    const block_q4_K * x      = vx;
+    const block_q4_K * x4     = vx;
+    const block_q5_K * x5     = vx;
     const sparse_q8 *  y      = vy;
     __m512             acc[2] = { 0 };
     for (int i = 0; i < n / QK_K; ++i) {
+        const uint8_t * qs = q5 ? x5[i].qs : x4[i].qs;
+        const __m512i   high = q5 ? _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) x5[i].qh)) :
+                                    _mm512_setzero_si512();
         uint32_t s[3];
-        memcpy(s, x[i].scales, sizeof(s));
+        memcpy(s, q5 ? x5[i].scales : x4[i].scales, sizeof(s));
         const uint32_t sc[2] = { s[0] & 0x3f3f3f3f, (s[2] & 0x0f0f0f0f) | ((s[0] >> 2) & 0x30303030) };
         const uint32_t mn[2] = { s[1] & 0x3f3f3f3f, ((s[2] >> 4) & 0x0f0f0f0f) | ((s[1] >> 2) & 0x30303030) };
         const __m256   d8    = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) y[i].d));
@@ -4650,8 +4654,14 @@ static void sparse_q4_k(DOT_PARAMS) {
         for (int j = 0; j < 2; ++j) {
             __m512i dot[2], sum[2];
             for (int k = 0; k < 2; ++k) {
-                const __m512i  w = _mm512_and_si512(_mm512_srli_epi16(_mm512_loadu_si512(x[i].qs + 64 * k), 4 * j),
-                                                    _mm512_set1_epi8(15));
+                __m512i w = _mm512_and_si512(_mm512_srli_epi16(_mm512_loadu_si512(qs + 64 * k), 4 * j),
+                                             _mm512_set1_epi8(15));
+                if (q5) {
+                    const int bit = 4*k + j;
+                    const __m512i mask = _mm512_mask_blend_epi32(0xff00, _mm512_set1_epi8(1 << bit),
+                                                                          _mm512_set1_epi8(4 << bit));
+                    w = _mm512_mask_add_epi8(w, _mm512_test_epi8_mask(high, mask), w, _mm512_set1_epi8(16));
+                }
                 const int8_t * p = y[i].qs + 128 * k + 32 * j;
                 const __m512i  v = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) p)),
                                                       _mm256_loadu_si256((const __m256i *) (p + 64)), 1);
@@ -4669,12 +4679,54 @@ static void sparse_q4_k(DOT_PARAMS) {
             ms =
                 _mm512_fmadd_ps(mul, _mm512_cvtepi32_ps(_mm512_mullo_epi32(minval, sparse_pair16(sum[0], sum[1]))), ms);
         }
-        const __m512 d = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
-        const __m512 m = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].dmin));
+        const __m512 d = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(q5 ? x5[i].d    : x4[i].d));
+        const __m512 m = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(q5 ? x5[i].dmin : x4[i].dmin));
         acc[i % 2]     = _mm512_add_ps(acc[i % 2], _mm512_fmsub_ps(d, ds, _mm512_mul_ps(m, ms)));
     }
     const __m512 t = _mm512_add_ps(acc[0], acc[1]);
     *r             = hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(t), _mm512_extractf32x8_ps(t, 1)));
+}
+
+static void sparse_q4_k(DOT_PARAMS) {
+    sparse_q45_k(n, r, bs, vx, bx, vy, by, nrc, false);
+}
+
+static void sparse_q5_k(DOT_PARAMS) {
+    sparse_q45_k(n, r, bs, vx, bx, vy, by, nrc, true);
+}
+
+// Each CUDA lane combines eight weights from each of two planes 64 elements apart.
+static void sparse_q6_k_impl(DOT_PARAMS, bool single) {
+    DOT_UNUSED;
+    const block_q6_K * x = vx;
+    const sparse_q8 *  y = vy;
+    __m256 acc[4] = { 0 };
+    for (int i = 0; i < n / QK_K; ++i) {
+        const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
+        const __m256 d8 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) y[i].d));
+        for (int k = 0; k < 2; ++k) {
+            const __m512i lo = _mm512_loadu_si512(x[i].ql + 64*k);
+            __m512i hi = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (x[i].qh + 32*k)));
+            hi = _mm512_mask_srli_epi16(hi, 0xffff0000, hi, 2);
+            __m256 sum = _mm256_setzero_ps();
+            for (int j = 0; j < 2; ++j) {
+                const int offset = 4*k + 2*j;
+                const __m512i low = _mm512_and_si512(_mm512_srli_epi16(lo, 4*j), _mm512_set1_epi8(15));
+                const __m512i high = _mm512_and_si512(_mm512_slli_epi16(hi, 4 - 4*j), _mm512_set1_epi8(48));
+                const __m512i v = _mm512_loadu_si512(y[i].qs + 32*offset);
+                const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_or_si512(low, high), v);
+                const __m512i bias = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(32), v);
+                const __m256i q = sparse_sum8(_mm512_sub_epi32(dot, bias));
+                const __m128i scales = _mm_loadu_si32(x[i].scales + 2*offset);
+                const __m256i sc = _mm256_cvtepi8_epi32(_mm_unpacklo_epi8(scales, scales));
+                const __m256i idx = _mm256_add_epi32(_mm256_set1_epi32(offset), _mm256_setr_epi32(0,0,0,0,1,1,1,1));
+                sum = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(d8, idx), _mm256_cvtepi32_ps(_mm256_mullo_epi32(q, sc)), sum);
+            }
+            const int lane = 2*(i % 2) + k;
+            acc[lane] = sparse_accumulate(single, d, sum, acc[lane]);
+        }
+    }
+    *r = sparse_reduce(acc);
 }
 
 static inline void sparse_q2_0_impl(DOT_PARAMS, bool single) {
@@ -4816,6 +4868,7 @@ SPARSE_VARIANTS(sparse_iq4_nl)
 SPARSE_VARIANTS(sparse_q2_0)
 SPARSE_VARIANTS(sparse_q2_k)
 SPARSE_VARIANTS(sparse_q3_k)
+SPARSE_VARIANTS(sparse_q6_k)
 SPARSE_VARIANTS(sparse_q8_0)
 #    undef SPARSE_VARIANTS
 
@@ -4841,6 +4894,10 @@ ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
             return tokens == 1 ? sparse_q3_k_one : sparse_q3_k_many;
         case GGML_TYPE_Q4_K:
             return sparse_q4_k;
+        case GGML_TYPE_Q5_K:
+            return sparse_q5_k;
+        case GGML_TYPE_Q6_K:
+            return tokens == 1 ? sparse_q6_k_one : sparse_q6_k_many;
         case GGML_TYPE_Q8_0:
             return tokens == 1 ? sparse_q8_0_one : sparse_q8_0_many;
         default:

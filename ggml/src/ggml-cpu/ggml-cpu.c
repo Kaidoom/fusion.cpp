@@ -3305,9 +3305,12 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     const bool qwen_k = (gate->type == GGML_TYPE_Q2_K || gate->type == GGML_TYPE_Q3_K ||
                          gate->type == GGML_TYPE_Q4_K || gate->type == GGML_TYPE_IQ4_XS) &&
                         (down->type == GGML_TYPE_IQ4_XS || (down->type == GGML_TYPE_Q4_K && gate->type != GGML_TYPE_Q2_K));
+    const bool qwen_ud = (gate->type == GGML_TYPE_Q4_K && down->type == GGML_TYPE_Q5_K) ||
+                         ((gate->type == GGML_TYPE_Q4_K || gate->type == GGML_TYPE_Q5_K || gate->type == GGML_TYPE_Q6_K) &&
+                          down->type == GGML_TYPE_Q6_K);
     const bool qwen_q8 = gate->type == GGML_TYPE_Q8_0 && down->type == GGML_TYPE_Q8_0;
     const bool qwen = ggml_cpu_sparse_mmvq && gate->ne[0] == 2048 && gate->ne[1] == 512 &&
-                      down->ne[0] == 512 && down->ne[1] == 2048 && (qwen_k || qwen_q8);
+                      down->ne[0] == 512 && down->ne[1] == 2048 && (qwen_k || qwen_ud || qwen_q8);
     const bool mmvq = flash || qwen;
 #else
     const bool mmvq = false;

@@ -33,13 +33,17 @@ The Qwen4 path is opt-in. It targets the 40-layer Qwen4Exp layout with 256 exper
 | Gate and up | Down |
 | --- | --- |
 | Q2_K | IQ4_XS |
-| Q3_K, Q4_K or IQ4_XS | IQ4_XS or Q4_K |
+| Q3_K or IQ4_XS | IQ4_XS or Q4_K |
+| Q4_K | IQ4_XS, Q4_K, Q5_K or Q6_K |
+| Q5_K or Q6_K | Q6_K |
 | Q8_0 | Q8_0 |
 | IQ3_S | IQ3_S or IQ3_XXS |
 | IQ2_XXS | IQ3_S or IQ2_S |
 | IQ3_XXS, IQ2_S, IQ2_XS or IQ1_M | IQ3_S |
 
 This covers all seven pools in GSQ-RCO Q4_K_S and all eight in GSQ-RCO IQ3_S. Each pool tracks its own CPU quota. The proportional cache allocation stays in place. FlashNext layer budgets do not apply.
+
+UD-Q4_K_XL uses Q4_K gate/up with Q5_K or Q6_K down and Q5_K gate/up with Q6_K down. UD-Q6_K_XL uses Q6_K throughout its routed experts. On Zen 5, `GGML_CPU_SPARSE_FFN=2` uses the CUDA matrix-vector grouping and reduction order for these four layouts. The ordinary CPU path remains available on other processors.
 
 The Q8_0 layout requires all three routed expert matrices to use Q8_0. The N-gram table, attention and shared experts can use other formats. On Zen 5, `GGML_CPU_SPARSE_FFN=2` uses the same eight-value dot product groups as CUDA for these experts. Other CPUs can still use balancing and the regular CPU kernels. Small differences in activation rounding can change sampled tokens.
 

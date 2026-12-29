@@ -41,6 +41,19 @@ static bool test_qwen4_layouts() {
         if (llama_moe_qwen4_layout(pool) != (type != GGML_TYPE_Q2_K)) {
             return false;
         }
+        for (const auto type_down : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+            down.type = type_down;
+            if (llama_moe_qwen4_layout(pool) != (type == GGML_TYPE_Q4_K)) {
+                return false;
+            }
+        }
+    }
+    for (const auto type : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        gate.type = up.type = type;
+        down.type = GGML_TYPE_Q6_K;
+        if (!llama_moe_qwen4_layout(pool)) {
+            return false;
+        }
         down.type = GGML_TYPE_Q5_K;
         if (llama_moe_qwen4_layout(pool)) {
             return false;
