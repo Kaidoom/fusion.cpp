@@ -7,6 +7,7 @@
 #include <map>
 #include <cassert>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -319,6 +320,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
+    const char * moe_lora = getenv("LLAMA_MOE_LORA");
+    const bool place_down = moe_lora && atoi(moe_lora) == 1 && model.arch == LLM_ARCH_QWEN4EXP &&
+                            model.n_devices() == 1 && model.hparams.n_embd == 2048 && model.hparams.n_layer() == 40;
+
     // add tensors
     for (auto & it : ab_map) {
         const std::string & name = it.first;
@@ -357,6 +362,25 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
         }
 
+        // Keep small down adapters on the layer device. The base expert bank stays in host memory.
+        bool moe_down = false;
+        if (place_down && model_tensor->ne[0] == 512 && model_tensor->ne[1] == 2048 && model_tensor->ne[2] == 256 &&
+                w.a->type == w.b->type && ((w.a->type == GGML_TYPE_BF16 && w.a->ne[1] == 2) ||
+                                           (w.a->type == GGML_TYPE_F32  && w.a->ne[1] == 1))) {
+            for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+                if (model.layers[il].ffn_down_exps != model_tensor) {
+                    continue;
+                }
+                const auto dev = model.dev_layer(il);
+                if (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0 &&
+                        buft == ggml_backend_dev_host_buffer_type(dev)) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                    moe_down = true;
+                }
+                break;
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
 
         ggml_context * dev_ctx = ctx_for_buft(buft);
@@ -384,7 +408,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         ggml_tensor * tensor_b = ggml_dup_tensor(dev_ctx, w.b);
         ggml_set_name(tensor_a, w.a->name);
         ggml_set_name(tensor_b, w.b->name);
-        adapter.ab_map[name] = llama_adapter_lora_weight(tensor_a, tensor_b);
+        auto & weight = adapter.ab_map[name];
+        weight = llama_adapter_lora_weight(tensor_a, tensor_b);
+        weight.moe_down = moe_down;
+        adapter.n_moe_down += moe_down;
     }
 
     // allocate tensors / buffers and zero
@@ -428,6 +455,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
     // register adapter with model
     model.loras.insert(&adapter);
 
+    if (adapter.n_moe_down > 0) {
+        LLAMA_LOG_INFO("%s: placed %u routed down adapters on CUDA for split MoE execution\n", __func__, adapter.n_moe_down);
+    }
     LLAMA_LOG_INFO("%s: loaded %zu tensors from lora file\n", __func__, adapter.ab_map.size()*2);
 }
 

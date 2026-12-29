@@ -1255,7 +1255,10 @@ struct llm_graph_context {
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
                      bool   cached = true,
-                      int   il     = -1) const;
+                      int   il     = -1,
+              ggml_tensor ** merge_input = nullptr) const;
+
+    ggml_tensor * apply_lora_mm_id(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * res) const;
 
     // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;

@@ -48,6 +48,7 @@ using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
 struct llama_adapter_lora_weight {
     ggml_tensor * a = nullptr;
     ggml_tensor * b = nullptr;
+    bool moe_down = false;
 
     // get actual scale based on rank and alpha
     float get_scale(float alpha, float adapter_scale) const {
@@ -65,6 +66,7 @@ struct llama_adapter_lora {
 
     // map tensor name to lora_a_b
     std::unordered_map<std::string, llama_adapter_lora_weight> ab_map;
+    uint32_t n_moe_down = 0;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
@@ -83,7 +85,8 @@ struct llama_adapter_lora {
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
 
     uint32_t get_n_nodes() const {
-        return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat
+        // Extra views, gathers and activation sums for the split expert path.
+        return ab_map.size() * 6u + n_moe_down * 8u;
     }
 };
 

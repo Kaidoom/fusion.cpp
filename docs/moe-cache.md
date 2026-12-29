@@ -55,6 +55,14 @@ If a four-token Qwen4 batch has no new expert slots to upload, the fill pass wou
 
 To reproduce the hybrid test, also set `LLAMA_MOE_SHARED=1` to schedule the shared expert alongside CPU work and `GGML_CUDA_MOE_SPARSE_UPLOAD=1` to copy only active CPU results when possible. Keep the draft depth, cache size and sampling settings fixed when comparing the two paths.
 
+### Qwen4 down-projection LoRA
+
+Set `LLAMA_MOE_LORA=1` alongside the balancing options above to keep a switchable adapter on the split expert path. This is opt-in. It applies to the 40-layer Qwen4-35B-A3B layout on one CUDA device with pinned host expert weights. Supported routed down projections use BF16 rank two or F32 rank one. The loader reports how many it placed on CUDA. Allow 2.5 MiB per adapted layer for these matrices, in addition to the non-expert adapter weights.
+
+Each expert row runs in one pass. Fusion combines the unquantized SwiGLU activations for the selected rows and applies the down adapter once, using the original expert IDs. A gate or up adapter, a gate or up bias, or an unsupported down adapter keeps that layer on the ordinary path. Other adapter tensors use the normal LoRA implementation. CPU and GPU rounding can still change generated text.
+
+The base GGUF stays unchanged. Use the normal `--lora` or `--lora-scaled` options to load an adapter. To free the adapter buffers, start the server without those options. Setting a loaded adapter's scale to zero leaves its storage allocated.
+
 ### FlashNext IQ3_S layer budgets
 
 With dynamic scheduling, an 80% CPU miss share and borrowed prefill space, the 48-layer FlashNext IQ3_S layout can use a different split of persistent VRAM. Set `LLAMA_MOE_LAYER_BUDGET=0` to use the proportional split with all other scheduling settings unchanged. The server logs `applied FlashNext IQ3_S layer budgets` when the adjustment takes effect.

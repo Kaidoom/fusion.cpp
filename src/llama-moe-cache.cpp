@@ -2868,8 +2868,26 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
     }
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    // Gate and up deltas can make skipped rows nonzero. A down delta can run once after the passes merge.
+    bool split = true;
+    bool merge_lora = false;
+    for (const auto & entry : *g.loras) {
+        auto * adapter = entry.first;
+        if (!pimpl->balance || !adapter->n_moe_down || layer.biases || layer.gate_up_exps || !layer.gate_exps ||
+                !layer.up_exps || !layer.down_exps || g.cparams.training || g.cparams.cb_eval ||
+                adapter->get_weight(layer.gate_exps) || adapter->get_weight(layer.up_exps)) {
+            split = false;
+            break;
+        }
+        if (const auto * delta = adapter->get_weight(layer.down_exps)) {
+            if (!delta->moe_down) {
+                split = false;
+                break;
+            }
+            merge_lora = true;
+        }
+    }
+    bool cpu_part = !layer.weight_before_ffn && split;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -2952,7 +2970,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // Layer aliases use the physical slot map, so its owner also handles the upload plan.
     auto & l = pimpl->layers[pimpl->layers[il].phys_il];
-    const bool dual = cpu_map && l.dual_map && !pimpl->reader && !layer.biases && g.loras->empty() &&
+    const bool dual = cpu_map && l.dual_map && !pimpl->reader && !layer.biases &&
             g.cparams.cb_eval == nullptr && g.sched &&
             selected_experts->ne[0] == pimpl->n_expert_used && selected_experts->ne[1] == pimpl->overlap_tokens &&
             ggml_backend_sched_get_n_copies(g.sched) == 1;
@@ -2996,9 +3014,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             return ggml_view_2d(ctx0, both, selected_experts->ne[0], selected_experts->ne[1],
                     selected_experts->ne[0]*sizeof(int32_t), k*both->nb[1]);
         };
-        return { il, plane(0), cpu_ids, plane(1) };
+        return { il, plane(0), cpu_ids, plane(1), merge_lora };
     }
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids, nullptr, cpu_ids && merge_lora };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

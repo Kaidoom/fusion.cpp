@@ -376,11 +376,12 @@ struct test_sparse_ffn : public test_case {
     const int routes;
     const ggml_type intermediate;
     const int width;
+    const bool keep_act;
 
-    test_sparse_ffn(ggml_type gate_type, ggml_type down_type, int tokens, int routes, ggml_type intermediate = GGML_TYPE_F32, int width = 256) :
-        gate_type(gate_type), down_type(down_type), tokens(tokens), routes(routes), intermediate(intermediate), width(width) {}
+    test_sparse_ffn(ggml_type gate_type, ggml_type down_type, int tokens, int routes, ggml_type intermediate = GGML_TYPE_F32, int width = 256, bool keep_act = false) :
+        gate_type(gate_type), down_type(down_type), tokens(tokens), routes(routes), intermediate(intermediate), width(width), keep_act(keep_act) {}
 
-    std::string vars() override { return VARS_TO_STR6(gate_type, down_type, tokens, routes, intermediate, width); }
+    std::string vars() override { return VARS_TO_STR7(gate_type, down_type, tokens, routes, intermediate, width, keep_act); }
     std::string op_desc(ggml_tensor *) override { return "SPARSE_FFN"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err(ggml_backend_t backend) override {
@@ -413,7 +414,8 @@ struct test_sparse_ffn : public test_case {
         ggml_set_type(a, intermediate);
         ggml_set_type(b, intermediate);
         auto * act = ggml_swiglu_split(ctx, a, b);
-        return ggml_mul_mat_id(ctx, down, act, ids);
+        auto * out = ggml_mul_mat_id(ctx, down, act, ids);
+        return keep_act ? ggml_concat(ctx, out, act, 0) : out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -4274,6 +4276,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (ggml_type gate : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
                 test_cases.emplace_back(new test_sparse_ffn(gate, GGML_TYPE_Q6_K, tokens, 3, GGML_TYPE_F32, 2048));
             }
+        }
+        for (int routes : {0, 3, 8}) {
+            test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 4, routes, GGML_TYPE_F32, 2048, true));
         }
     }
 

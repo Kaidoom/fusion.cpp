@@ -3272,14 +3272,14 @@ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_in
 // Compute only the CPU routes. Quantize each input once and feed the gate and up rows directly to SwiGLU.
 static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, const struct ggml_compute_params * p) {
     const enum ggml_op ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID };
-    const int output = idx + 3;
-    if (!ggml_can_fuse_subgraph(graph, idx, 4, ops, &output, 1)) {
+    const int outputs[] = { idx + 3, idx + 2 };
+    if (!ggml_can_fuse_subgraph(graph, idx, 4, ops, outputs, 2)) {
         return false;
     }
     struct ggml_tensor * a = graph->nodes[idx];
     struct ggml_tensor * b = graph->nodes[idx + 1];
     struct ggml_tensor * act = graph->nodes[idx + 2];
-    struct ggml_tensor * dst = graph->nodes[output];
+    struct ggml_tensor * dst = graph->nodes[outputs[0]];
     const struct ggml_tensor * in = a->src[1];
     const struct ggml_tensor * ids = a->src[2];
     // The fused path keeps gate, up and SwiGLU in F32. Preserve rounding for BF16 intermediates.
@@ -3322,6 +3322,11 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
         return false;
     }
 
+    // A down adapter needs the original SwiGLU values from the CPU routes.
+    const bool keep_act = ggml_node_get_use_count(graph, idx + 2) > 1 || (act->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (act->view_src || (keep_act && (!mmvq || gate->ne[0] != 2048 || !ggml_is_contiguous(act)))) {
+        return false;
+    }
     const int k = gate->ne[0], m = gate->ne[1], n = down->ne[1];
     const int used = ids->ne[0], tokens = ids->ne[1];
     const enum ggml_type input_type = mmvq ? GGML_TYPE_Q8_0 : GGML_TYPE_Q8_K;
@@ -3362,6 +3367,9 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
 
     if (count == 0) {
         for (int i = ith; i < used*tokens; i += nth) {
+            if (keep_act) {
+                memset((float *) act->data + i*m, 0, m*sizeof(float));
+            }
             memset((float *) dst->data + i*n, 0, n*sizeof(float));
         }
         return true;
@@ -3409,6 +3417,9 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
             dot(k, u + j, 0, w1 + j*up->nb[1], 0, q, 0, 1);
         }
         ggml_vec_swiglu_f32(tile, y, g, u);
+        if (keep_act) {
+            memcpy((float *) act->data + i*m + start, y, tile*sizeof(float));
+        }
 #ifdef GGML_CPU_SPARSE_MMVQ
         if (qwen) {
             ggml_sparse_pack_q8_tile(y, z + i*mid, job%tiles);
@@ -3419,6 +3430,9 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
     }
     for (int i = ith; i < used*tokens; i += nth) {
         if (route[i] == -1) {
+            if (keep_act) {
+                memset((float *) act->data + i*m, 0, m*sizeof(float));
+            }
             memset((float *) dst->data + i*n, 0, n*sizeof(float));
         }
     }

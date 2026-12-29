@@ -31,6 +31,7 @@ struct llama_moe_cache_lookup {
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
+    bool merge_lora = false; // apply the down adapter once to the combined activations
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]

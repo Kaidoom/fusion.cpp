@@ -2004,7 +2004,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           ggml_tensor * slots,
                  bool   cached,
-                  int   il) const {
+                  int   il,
+          ggml_tensor ** merge_input) const {
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
@@ -2026,21 +2027,39 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         }
     }
 
+    if (merge_input) {
+        // Each pass has nonzero activations only for its own rows.
+        *merge_input = *merge_input ? ggml_add(ctx0, *merge_input, cur) : cur;
+        return res;
+    }
+    return apply_lora_mm_id(w, cur, ids, res);
+}
+
+ggml_tensor * llm_graph_context::apply_lora_mm_id(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * res) const {
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
             continue;
         }
 
-        const float alpha = lora.first->alpha;
-        const float rank  = (float) lw->b->ne[0];
-        const float scale = alpha ? lora.second * alpha / rank : lora.second;
-
-        ggml_tensor * ab_cur = ggml_mul_mat_id(
-                ctx0, lw->b,
-                ggml_mul_mat_id(ctx0, lw->a, cur, ids),
-                ids
-                );
+        const float scale = lw->get_scale(lora.first->alpha, lora.second);
+        ggml_tensor * ab_cur;
+        // A prefill chunk can have no output rows. Leave empty batches to the standard indexed path.
+        const bool small = lw->moe_down && cur->ne[2] > 0 && cur->ne[2] <= 8 && cur->ne[1] == ids->ne[0];
+        if (small && lw->a->type == GGML_TYPE_BF16) {
+            // Match the CPU adapter's BF16 inputs and keep both small indexed projections on the device.
+            auto * ax = ggml_mul_mat_id(ctx0, lw->a, ggml_cast(ctx0, cur, GGML_TYPE_BF16), ids);
+            ab_cur = ggml_mul_mat_id(ctx0, lw->b, ggml_cast(ctx0, ax, GGML_TYPE_BF16), ids);
+        } else if (small && lw->b->ne[0] == 1) {
+            // Keep the original dot product. A rank-one expansion only scales the selected vectors.
+            auto * idx = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ids), ggml_nelements(ids));
+            auto * b = ggml_reshape_2d(ctx0, lw->b, lw->b->ne[1], lw->b->ne[2]);
+            auto * rows = ggml_get_rows(ctx0, b, idx);
+            auto * ax = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, lw->a, cur, ids), 1, idx->ne[0]);
+            ab_cur = ggml_reshape_3d(ctx0, ggml_mul(ctx0, rows, ax), w->ne[1], ids->ne[0], ids->ne[1]);
+        } else {
+            ab_cur = ggml_mul_mat_id(ctx0, lw->b, ggml_mul_mat_id(ctx0, lw->a, cur, ids), ids);
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);
@@ -2659,6 +2678,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
+    ggml_tensor * merge_input = nullptr;
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
@@ -2798,7 +2818,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il, cache.merge_lora ? &merge_input : nullptr);
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2815,6 +2835,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
                 }, &build_experts);
 
+    if (merge_input) {
+        experts = apply_lora_mm_id(down_exps, merge_input, selected_experts, experts);
+    }
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
