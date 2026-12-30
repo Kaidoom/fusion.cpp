@@ -90,6 +90,8 @@ For Nano MXFP4 with 28 routed layers, `LLAMA_MOE_BALANCE=2`, `LLAMA_MOE_REUSE=1`
 
 This policy applies to CPU shares from 0.5 to 0.85 with at least 64 slots per routed layer on average across both pools and 48 per moved layer in the borrowed pool. When the split moves extra layers, both pools rank eviction candidates by age squared divided by two to the power of the frequency class. This gives recent use more weight. The planner still protects all routes in the current batch and prioritizes misses shared by multiple tokens for upload.
 
+With this weighted split and `LLAMA_MOE_BALANCE=2`, the planner also spreads uploads across two-token verification steps. One copy can overlap cached GPU work. When the CPU has handled fewer misses than its running quota, the planner raises the estimated cost of additional copies in the same layer. At ten or more distinct misses it keeps the original cost estimate to avoid overloading the CPU. This changes the timing of transfers while keeping the same CPU quota and cache size.
+
 Set `LLAMA_MOE_LAYER_BUDGET=0` to restore the proportional split and normal eviction rule. Changing the split can change which experts run on each device and therefore the sampled output.
 
 ### Reducing small Nano uploads

@@ -189,6 +189,29 @@ static bool test_nano_cost() {
            choose(once, 2048, 2, true) == choose(once, 2048, 2, false);
 }
 
+static bool test_nano_bursts() {
+    auto uploads = [](int count, int repeated, int owed, bool spread) {
+        std::vector<int32_t> misses;
+        std::vector<uint32_t> frequency;
+        for (int i = 0; i < count; ++i) {
+            misses.push_back(i);
+            frequency.push_back(i < repeated ? 2 : 1);
+        }
+        llama_moe_balance policy;
+        policy.owed = owed;
+        return count - policy.choose(misses, frequency, 3264*1024, 2, 10, count - 2, true, nullptr, spread);
+    };
+
+    // One upload relieves a busy CPU or replaces two uploads when two experts repeat.
+    if (uploads(6, 0, 0, false) != 0 || uploads(6, 0, 0, true) != 1 ||
+            uploads(5, 2, 0, false) != 2 || uploads(5, 2, 0, true) != 1) {
+        return false;
+    }
+    // Positive debt leaves more work for the CPU. A full token of misses keeps the original costs.
+    return uploads(9, 0, 0, true) == 3 && uploads(9, 0, 3, true) == 2 && uploads(9, 0, 8, true) == 1 &&
+           uploads(10, 0, 8, true) == uploads(10, 0, 8, false);
+}
+
 static bool test_nano_bypass() {
     const std::vector<int32_t> misses = { 0, 1, 2, 3 };
     const std::vector<uint32_t> five = { 1, 2, 1, 1 };
@@ -224,15 +247,15 @@ static bool test_nano_bypass() {
            fallback(3264, 2, 8, true) && fallback(3264, 2, 10, false);
 }
 
-static bool test_quota(int used, int experts, std::size_t bytes, bool nano = false) {
+static bool test_quota(int used, int experts, std::size_t bytes, bool nano = false, bool spread = false) {
     std::mt19937 rng(324987);
     for (int pct : { 1, 20, 50, 80, 95, 99 }) {
         llama_moe_balance policy;
         int total = 0;
         int host = 0;
         for (int step = 0; step < 4096; ++step) {
-            const int tokens = 2 + rng()%7;
-            int left = tokens*used;
+            const int tokens = spread ? 2 : 2 + rng()%7;
+            int left = spread ? 1 + rng()%(tokens*used) : tokens*used;
             std::vector<int32_t> misses;
             std::vector<uint32_t> frequency(experts);
             while (left > 0) {
@@ -244,7 +267,7 @@ static bool test_quota(int used, int experts, std::size_t bytes, bool nano = fal
             }
             const int count = (int) misses.size();
             const int quota = (total + count)*pct/100 - total*pct/100;
-            const int actual = policy.choose(misses, frequency, bytes, tokens, used, quota, nano);
+            const int actual = policy.choose(misses, frequency, bytes, tokens, used, quota, nano, nullptr, spread);
             total += count;
             host += actual;
             if (actual < 0 || actual > count || policy.owed != total*pct/100 - host ||
@@ -317,6 +340,7 @@ static bool test_layer_budget() {
 int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
             !test_nano_cost() || !test_nano_bypass() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
+            !test_nano_bursts() || !test_quota(10, 512, 3264*1024, true, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");

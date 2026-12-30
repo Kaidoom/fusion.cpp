@@ -106,7 +106,8 @@ struct llama_moe_balance {
     // The cache sends the most frequently selected misses to the device first.
     // An upload serves all of an expert's rows, but the CPU computes each row.
     int choose(const std::vector<int32_t> & misses, const std::vector<uint32_t> & frequency,
-               std::size_t bytes, int tokens, int used, int quota, bool nano_early = false, bool * can_skip_upload = nullptr) {
+               std::size_t bytes, int tokens, int used, int quota, bool nano_early = false,
+               bool * can_skip_upload = nullptr, bool spread_uploads = false) {
         const int count = (int) misses.size();
         if (count == 0 || tokens < 2 || tokens > max_tokens) {
             return quota;
@@ -134,9 +135,16 @@ struct llama_moe_balance {
             const int copies = count - host;
             if (nano) {
                 // Nano MXFP4 on Zen 5 and Ada. Uploads contend for host bandwidth. Repeated rows reuse weights.
-                const int cpu = 48*rows - 14*(rows - host) + 42*copies;
-                // Attention and cached work hide the first transfers. Give newly cached experts a small reuse credit.
                 const int gpu = std::max(copies ? 305 : 285, 12 + 131*copies);
+                if (spread_uploads && count < used) {
+                    // The first copy can overlap cached work. Charge more for a burst when the CPU owes work.
+                    const int cpu = 54*rows - 14*(rows - host) + 26*copies;
+                    const int burst = 8*std::clamp(owed, 0, 3)*std::max(0, copies - 1);
+                    const int transfer = (owed >= 8 ? 8 : 2)*copies;
+                    return (float) (std::max(cpu, gpu) + burst + transfer);
+                }
+                // Keep the reuse credit for larger batches of misses.
+                const int cpu = 48*rows - 14*(rows - host) + 42*copies;
                 return (float) (std::max(cpu, gpu) - 5*copies);
             }
             return std::max(cpu_row*rows, device + upload*copies);

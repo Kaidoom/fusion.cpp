@@ -2643,8 +2643,10 @@ struct llama_moe_cache::impl {
             if (!balance || share_q == 0 || n_miss == 0 || n_tokens < 2 || n_tokens > llama_moe_balance::max_tokens || n_used != n_expert_used) {
                 return quota;
             }
+            const bool nano = nano_early && src == l.dual_map;
+            const bool weighted = nano && g.lru.prefer_recent;
             const size_t host = g.policy.choose(g.lru.misses, g.lru.frequency, l.expert_bytes, (int) n_tokens, n_used, (int) quota,
-                    nano_early && src == l.dual_map, nano_bypass && g.lru.prefer_recent ? &l.can_skip_upload : nullptr);
+                    nano, weighted && nano_bypass ? &l.can_skip_upload : nullptr, weighted && !nano_bypass);
             if (report) {
                 ++balanced;
                 to_cpu += host > quota ? host - quota : 0;
