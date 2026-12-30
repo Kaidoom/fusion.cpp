@@ -1136,11 +1136,11 @@ void ggml_cuda_nano_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * q, 
 #endif
 
 // Dedicated MoE multi-token kernel.
-// Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
-// Block: (warp_size, ncols_dst) - each warp handles one token independently.
+// The default grid covers row groups and channels, with one warp per token.
+// With warps_per_route, the grid covers channels, tokens and row tiles. Each warp handles a row group.
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, int warps_per_route = 0>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1193,12 +1193,14 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
-    const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const uint32_t token_idx   = warps_per_route ? blockIdx.y : threadIdx.y;
+    const uint32_t route       = warps_per_route ? blockIdx.x : blockIdx.y;
+    const uint32_t row_block   = warps_per_route ? blockIdx.z*warps_per_route + threadIdx.y : blockIdx.x;
+    const int      row0        = c_rows_per_block*row_block;
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
-    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+    const uint32_t channel_dst = shared_expert ? 0 : route;
 
     if (token_idx >= ncols_dst) {
         return;
@@ -1316,13 +1318,13 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+        const int cc, const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
 
     const bool has_fusion = mmvq_has_fusion(fusion);
 
@@ -1333,6 +1335,20 @@ static void mul_mat_vec_q_moe_launch(
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride);
     };
+
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        // Interleave both tokens' routes so shared weights stay hot even when their ranks differ.
+        // Group adjacent rows per route to reduce the cost of masked experts in the upload pass.
+        constexpr int warps_per_route = 4;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE && ncols_dst == 2 && nchannels_dst == 10 &&
+                type_dst == GGML_TYPE_F32 && !has_fusion && !fusion.shared_up &&
+                ((ncols_x == 768 && nrows_x == 4096) || (ncols_x == 4096 && nrows_x == 768))) {
+            launch_params.block_nums = dim3(nchannels_dst, ncols_dst, nblocks_rows / warps_per_route);
+            launch_params.block_dims = dim3(warp_size, warps_per_route);
+            launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32, warps_per_route>, (float *) dst);
+            return;
+        }
+    }
 
     switch (type_dst) {
         case GGML_TYPE_F32:
@@ -1450,7 +1466,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, cc, warp_size, nchannels_dst, stream);
         return;
     }
 
