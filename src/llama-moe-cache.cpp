@@ -1169,6 +1169,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
+        bool can_skip_upload = false;
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         size_t expert_bytes = 0;
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
@@ -1214,6 +1215,7 @@ struct llama_moe_cache::impl {
 
     bool balance = false;
     bool nano_early = false;
+    bool nano_bypass = false;
     size_t balanced = 0;
     size_t to_cpu = 0;
     size_t to_gpu = 0;
@@ -1435,8 +1437,9 @@ struct llama_moe_cache::impl {
                     return g.unscaled() && llama_moe_nano_layout(g.ref);
                 });
         // Keep the fixed-share policy for Qwen4 and Nano unless explicitly enabled.
-        const bool nano_cost = nano && adaptive && atoi(adaptive) == 2;
-        const bool enabled = adaptive ? atoi(adaptive) == 1 || nano_cost : flash;
+        const int mode = adaptive ? atoi(adaptive) : 0;
+        const bool nano_cost = nano && (mode == 2 || mode == 3);
+        const bool enabled = adaptive ? mode == 1 || nano_cost : flash;
         const bool supported = (model.arch == LLM_ARCH_QWEN4EXP && (flash || qwen4)) || nano;
         balance = cpu_share > 0.0f && cpu_share < 1.0f && supported && enabled && devices.size() == 1 &&
                   reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
@@ -1455,6 +1458,7 @@ struct llama_moe_cache::impl {
             const char * shared = getenv("LLAMA_MOE_SHARED");
             const char * sparse = getenv("GGML_CPU_SPARSE_FFN");
             nano_early = nano_cost && nano_overlap && upload_moe && shared && atoi(shared) == 2 && sparse && atoi(sparse) == 2;
+            nano_bypass = nano_early && mode == 3;
         }
 
         // Keep the extra MMQ guard slot in every bank, including banks without zero slots.
@@ -1549,6 +1553,9 @@ struct llama_moe_cache::impl {
 
         if (balance && !no_alloc) {
             LLAMA_LOG_INFO("%s: dynamic CPU/GPU expert scheduling enabled, %.1f%% CPU target, CUDA skips CPU routes\n", __func__, 100.0*cpu_share);
+            if (nano_bypass) {
+                LLAMA_LOG_INFO("%s: Nano can exceed the CPU target for small misses with weighted cache pools\n", __func__);
+            }
         }
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
@@ -2637,7 +2644,7 @@ struct llama_moe_cache::impl {
                 return quota;
             }
             const size_t host = g.policy.choose(g.lru.misses, g.lru.frequency, l.expert_bytes, (int) n_tokens, n_used, (int) quota,
-                    nano_early && src == l.dual_map);
+                    nano_early && src == l.dual_map, nano_bypass && g.lru.prefer_recent ? &l.can_skip_upload : nullptr);
             if (report) {
                 ++balanced;
                 to_cpu += host > quota ? host - quota : 0;
@@ -2796,6 +2803,7 @@ struct llama_moe_cache::impl {
             }
             l.cpu_experts.clear();
             l.cpu_acc = 0;
+            l.can_skip_upload = false;
         }
     }
 

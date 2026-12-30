@@ -106,7 +106,7 @@ struct llama_moe_balance {
     // The cache sends the most frequently selected misses to the device first.
     // An upload serves all of an expert's rows, but the CPU computes each row.
     int choose(const std::vector<int32_t> & misses, const std::vector<uint32_t> & frequency,
-               std::size_t bytes, int tokens, int used, int quota, bool nano_early = false) {
+               std::size_t bytes, int tokens, int used, int quota, bool nano_early = false, bool * can_skip_upload = nullptr) {
         const int count = (int) misses.size();
         if (count == 0 || tokens < 2 || tokens > max_tokens) {
             return quota;
@@ -129,9 +129,10 @@ struct llama_moe_balance {
         int best = 0;
         int host = 0;
         int rows = 0;
+        const bool nano = nano_early && tokens == 2 && used == 10 && bytes == 3264*1024;
         const auto elapsed_us = [&](int host, int rows) {
             const int copies = count - host;
-            if (nano_early && tokens == 2 && used == 10 && bytes == 3264*1024) {
+            if (nano) {
                 // Nano MXFP4 on Zen 5 and Ada. Uploads contend for host bandwidth. Repeated rows reuse weights.
                 const int cpu = 48*rows - 14*(rows - host) + 42*copies;
                 // Attention and cached work hide the first transfers. Give newly cached experts a small reuse credit.
@@ -154,9 +155,20 @@ struct llama_moe_balance {
         }
 
         // Move at most one token's worth of work across windows. Repay it on later calls.
+        const bool prefer_cpu = best == count;
         const int target = owed + quota;
         best = std::clamp(std::clamp(best, target - used, target + used), 0, count);
         owed = target - best;
+
+        // Nano mode 3 can waive one quota-forced upload when the CPU work fits under the GPU work.
+        // Require a new upload in this layer before each bypass.
+        if (nano && can_skip_upload && best < count) {
+            if (*can_skip_upload && prefer_cpu && best + 1 == count && rows <= 5) {
+                *can_skip_upload = false;
+                return count;
+            }
+            *can_skip_upload = true;
+        }
         return best;
     }
 };

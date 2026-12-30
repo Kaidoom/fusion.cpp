@@ -189,6 +189,41 @@ static bool test_nano_cost() {
            choose(once, 2048, 2, true) == choose(once, 2048, 2, false);
 }
 
+static bool test_nano_bypass() {
+    const std::vector<int32_t> misses = { 0, 1, 2, 3 };
+    const std::vector<uint32_t> five = { 1, 2, 1, 1 };
+    const std::vector<uint32_t> six  = { 2, 2, 1, 1 };
+    llama_moe_balance policy;
+    policy.owed = -10;
+    bool a = false;
+    bool b = false;
+    auto choose = [&](bool * layer) {
+        return policy.choose(misses, five, 3264*1024, 2, 10, 3, true, layer);
+    };
+
+    // At the quota limit the normal policy must upload one expert. Each layer earns its own bypass.
+    if (choose(nullptr) != 3 || choose(&a) != 3 || !a || choose(&b) != 3 || !b ||
+            choose(&a) != 4 || a || !b || choose(&a) != 3 || !a || policy.owed != -10) {
+        return false;
+    }
+    if (policy.choose(misses, six, 3264*1024, 2, 10, 3, true, &a) != 3 || !a ||
+            policy.choose(misses, five, 3264*1024, 2, 10, 2, true, &a) != 2 || !a ||
+            policy.choose(misses, five, 3264*1024, 2, 10, 4, true, &a) != 4 || !a) {
+        return false;
+    }
+    auto fallback = [&](int kib, int tokens, int used, bool nano) {
+        llama_moe_balance ref;
+        ref.owed = -used;
+        auto test = ref;
+        bool credit = false;
+        const int expected = ref.choose(misses, five, kib*1024, tokens, used, 3, nano);
+        return test.choose(misses, five, kib*1024, tokens, used, 3, nano, &credit) == expected &&
+               test.owed == ref.owed && !credit;
+    };
+    return fallback(2048, 2, 10, true) && fallback(3264, 3, 10, true) &&
+           fallback(3264, 2, 8, true) && fallback(3264, 2, 10, false);
+}
+
 static bool test_quota(int used, int experts, std::size_t bytes, bool nano = false) {
     std::mt19937 rng(324987);
     for (int pct : { 1, 20, 50, 80, 95, 99 }) {
@@ -281,7 +316,7 @@ static bool test_layer_budget() {
 
 int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_nano_cost() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
+            !test_nano_cost() || !test_nano_bypass() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");

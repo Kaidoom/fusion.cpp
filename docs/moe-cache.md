@@ -27,7 +27,7 @@ For the single-CUDA FlashNext layout (512 experts, top 10, width 2560), `LLAMA_M
 
 After the cache fills, the planner counts how many rows use each missing expert in a batch of 2 to 8 tokens. An upload serves every row using that expert. CPU execution pays for each row. The planner estimates both costs for each split and minimizes the longer side, with repeated experts first in the upload order. Coefficients come from pinned IQ weights on Zen 5 and PCIe 4 x16. The policy uses actual routes and expert sizes, without measuring device speeds at runtime.
 
-Each group of layers with the same expert layout can deviate from its cumulative fixed-share quota by at most one token's worth of assignments. Later windows account for the difference. Other batch sizes keep the fixed quota. CUDA skips CPU routes via an ID of -1 in the device map. The host cache never treats a skip ID as a resident slot. The usual MMQ guard slot remains allocated.
+In modes 1 and 2, each group of layers with the same expert layout can deviate from its cumulative fixed-share quota by at most one token's worth of assignments. Later windows account for the difference. Other batch sizes keep the fixed quota. CUDA skips CPU routes via an ID of -1 in the device map. The host cache never treats a skip ID as a resident slot. The usual MMQ guard slot remains allocated.
 
 With `LLAMA_MOE_STATS=1`, closing a cache reports plan counts and how many assignments shifted in each direction relative to the fixed quota. Changes in device assignment can change floating-point rounding and sampled output.
 
@@ -91,6 +91,14 @@ For Nano MXFP4 with 28 routed layers, `LLAMA_MOE_BALANCE=2`, `LLAMA_MOE_REUSE=1`
 This policy applies to CPU shares from 0.5 to 0.85 with at least 64 slots per routed layer on average across both pools and 48 per moved layer in the borrowed pool. When the split moves extra layers, both pools rank eviction candidates by age squared divided by two to the power of the frequency class. This gives recent use more weight. The planner still protects all routes in the current batch and prioritizes misses shared by multiple tokens for upload.
 
 Set `LLAMA_MOE_LAYER_BUDGET=0` to restore the proportional split and normal eviction rule. Changing the split can change which experts run on each device and therefore the sampled output.
+
+### Reducing small Nano uploads
+
+To trade CPU work for fewer PCIe transfers, change `LLAMA_MOE_BALANCE=2` to `LLAMA_MOE_BALANCE=3` with the Nano MXFP4 settings above. This makes `--moe-cache-cpu-share` a **soft target** when the weighted split moves extra layers. Use mode 2 to keep the normal quota.
+
+During two-token verification, a layer can skip one 3.1875 MiB expert upload if only the quota calls for it and the CPU can handle all misses in at most five rows. An expert used twice counts as two rows. Each layer must upload again before it can skip another transfer. Resetting the layer clears that permission. Without the weighted split the scheduler keeps mode 2 behavior.
+
+The cutoff was measured on a Ryzen 9 9900X and RTX 4080. Compare uploads and time per draft at the same cache size. Fewer transfers can come with fewer cache hits and different MTP acceptance, so also check end-to-end throughput.
 
 ### Sharing the GPU budget with Nano MTP
 
