@@ -152,6 +152,9 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// Number of weight layers for device placement, including NextN and excluding extra KV slots.
+LLAMA_API uint32_t llama_model_n_layer_offload(const struct llama_model * model);
+
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
 LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
@@ -189,6 +192,18 @@ struct llama_moe_cache_borrow_info {
 };
 
 LLAMA_API llama_moe_cache_borrow_info llama_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+struct llama_test_moe_cache_host_info {
+    int64_t n_slots;       // slots of the host tier, 0 if none
+    size_t  device_misses; // experts uploaded by the lookups on the host
+    size_t  hits;          // of those, served by the host tier
+    size_t  misses;        // of those, read into the host tier
+    size_t  fallback;      // of those, read without the host tier
+    size_t  large_hits;    // expert tensors that large batches uploaded from the host tier
+    size_t  large_misses;  // and from the model files
+};
+
+LLAMA_API llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
@@ -230,6 +245,9 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
+// max number of spans pooled in one batch
+#define LLAMA_MAX_POOL_SPANS 64
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

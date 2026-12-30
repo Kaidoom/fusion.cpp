@@ -1630,6 +1630,14 @@ struct llama_model_deepseek2ocr : public llama_model_base {
 
 struct llama_model_glm_dsa : public llama_model_base {
     llama_model_glm_dsa(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    uint32_t loop_start = 0;
+    uint32_t loop_end   = 0;
+    uint32_t n_phys     = 0;
+    ggml_tensor * loop_gate[2]   = {};
+    ggml_tensor * loop_gate_b[2] = {};
+
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return true; }
@@ -1697,13 +1705,6 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
 
-    template <bool is_enc>
-    struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
-
-        ggml_tensor * build_inp_embd_enc() const;
-    };
-
     // inputs and stages shared by the decoder graphs of the heads
     struct graph_base : public llm_graph_context {
         int64_t n_embd_head;
@@ -1763,6 +1764,7 @@ struct llama_model_dflash : public llama_model_base {
     };
 
     // graph helpers shared by the backbones
+    static bool          is_draft_block(const llm_graph_context & g);
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
@@ -2038,6 +2040,10 @@ struct llama_model_exaone_moe : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+    };
+
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
     };
 
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
@@ -2763,7 +2769,8 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il);
+        ggml_tensor * mix_query(ggml_tensor * mixed, int q);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2782,7 +2789,7 @@ struct llama_model_inkling2 : public llama_model_base {
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
-        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        // cache slot il of physical layer ip; messages, the output of mix(), are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
                 ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);

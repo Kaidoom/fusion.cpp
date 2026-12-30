@@ -1325,6 +1325,9 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
+            if (cparams.moe_cache_size == 0) {
+                cparams.moe_cache_host_size = 0;
+            }
             if (dflash2) {
                 auto draft = common_base_params_to_speculative(params);
                 auto mp = common_model_params_to_llama(draft);
@@ -1415,6 +1418,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
 
     // the params as given, if no cache can be set up
     const int32_t         n_ubatch_user  = params.n_ubatch;
+    const int32_t         draft_ubatch   = params.speculative.draft.n_ubatch;
     const llama_load_mode load_mode_user = params.load_mode;
     const float           cpu_share_user = params.moe_cache_cpu_share;
     auto restore = [&]() {
@@ -1423,6 +1427,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         }
         params.moe_cache_size            = size_user;
         params.n_ubatch                  = n_ubatch_user;
+        params.speculative.draft.n_ubatch = draft_ubatch;
         params.load_mode                 = load_mode_user;
         params.moe_cache_cpu_share       = cpu_share_user;
     };
@@ -1491,6 +1496,10 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     if (!keep.n_ubatch && params.n_ubatch == n_ubatch_default) {
         const int32_t ub_base   = params.n_ubatch;
         const int64_t room_base = room(m);
+        // A larger target prefill must not silently enlarge the paired draft graph.
+        if ((has_draft || spec_mtp) && draft_ubatch == 0) {
+            params.speculative.draft.n_ubatch = ub_base;
+        }
         for (int32_t ub : { std::min(params.n_batch, (int32_t) 2048), (int32_t) 1024 }) {
             if (ub <= ub_base || ub > params.n_batch || params.n_ubatch != ub_base) {
                 continue;
@@ -1506,6 +1515,9 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
             } else {
                 params.n_ubatch = ub_base;
             }
+        }
+        if (params.n_ubatch == ub_base) {
+            params.speculative.draft.n_ubatch = draft_ubatch;
         }
         int64_t compute = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
@@ -1548,7 +1560,10 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
-        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+        if (params.moe_cache_host_size > 0) {
+            params.load_mode = LLAMA_LOAD_MODE_MMAP;
+            line_load = "mmap (host expert cache requested)";
+        } else if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
             // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
             params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
             line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
@@ -1599,7 +1614,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         int64_t size = size_first;
         bool    ok   = false;
         bool    used_cache = true;
-        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
+        for (int i = 0; i < 8 && size > 0 && !ok; i++) {
             params.moe_cache_size = (size_t) size;
             measurement mc;
             if (!measure(mc)) {
@@ -1627,7 +1642,8 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
                 mtp->placement_user = placement_user;
             }
             if (!ok) {
-                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
+                // Larger reductions on retry release whole expert slots.
+                size = used_cache ? (int64_t) ((double) size*scale) - ((8*MiB) << i) : 0;
             }
         }
         if (!ok) {
@@ -2261,11 +2277,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    cparams.type_k   = params.cache_type_k;
+    cparams.type_v   = params.cache_type_v;
+    cparams.type_act = params.act_type;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_host_size = params.moe_cache_host_size;
 
     return cparams;
 }
@@ -2736,7 +2754,7 @@ bool common_batch::set_output(int32_t idx, bool value) {
 }
 
 bool common_batch::set_embd(int32_t idx, llama_embd embd) {
-    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
+    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr || tokens[idx].source) {
         return false;
     }
     tokens[idx].embd = embd;
@@ -2768,6 +2786,13 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_embd(const embd_source & source, int32_t row, size_t width, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    const int32_t idx = add_embd({ nullptr, 1, width }, pos, seq_id, output);
+    tokens[idx].source = &source;
+    tokens[idx].source_row = row;
+    return idx;
+}
+
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
@@ -2785,6 +2810,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
 
+    int32_t transferred = off;
     for (int32_t i = off; i < off + n; ++i) {
         const token & t = tokens[i];
 
@@ -2797,6 +2823,18 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_pos(res, idx, t.pos.data());
             if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
+            }
+        } else if (t.source) {
+            idx = i - off;
+            if (i >= transferred) {
+                transferred = i + 1;
+                while (transferred < off + n && tokens[transferred].source == t.source &&
+                        tokens[transferred].seq_id == t.seq_id && tokens[transferred].source_row == t.source_row + (transferred - i)) {
+                    ++transferred;
+                }
+                if (t.source->transfer(res, t.seq_id, t.source_row, transferred - i) != idx) {
+                    throw std::runtime_error("failed to transfer embedding rows");
+                }
             }
         } else if (t.embd_row >= 0) {
             idx = llama_batch_ext_add_embd_row(res, t.seq_id, t.embd_row);
