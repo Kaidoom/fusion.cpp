@@ -159,6 +159,23 @@ static bool test_cost() {
            policy.owed == before;
 }
 
+static bool test_nano_borrow() {
+    if (llama_moe_nano_borrow(28, 1898, 461, 0.825f) != 8 ||
+        llama_moe_nano_borrow(28, 1506, 650, 0.825f) != 11 ||
+        llama_moe_nano_borrow(28, 1200, 454, 0.825f) != 0 ||
+        llama_moe_nano_borrow(28, 2000, 128, 0.825f) != 0 ||
+        llama_moe_nano_borrow(28, 1898, 461, 0.25f) != 0 ||
+        llama_moe_nano_borrow(28, 1898, 461, 0.95f) != 0 ||
+        llama_moe_nano_borrow(27, 1898, 461, 0.825f) != 0) {
+        return false;
+    }
+
+    // A class 2 expert that is three times older loses only under the recency policy.
+    return llama_moe_eviction_score(30, 2, false) < llama_moe_eviction_score(10, 0, false) &&
+           llama_moe_eviction_score(30, 2, true) > llama_moe_eviction_score(10, 0, true) &&
+           llama_moe_eviction_score(20, 2, true) == llama_moe_eviction_score(10, 0, true);
+}
+
 static bool test_nano_cost() {
     const std::vector<int32_t> misses = { 0, 1, 2, 3, 4, 5 };
     const std::vector<uint32_t> once(6, 1);
@@ -264,7 +281,7 @@ static bool test_layer_budget() {
 
 int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_nano_cost() || !test_quota(10, 512, 3264*1024, true) ||
+            !test_nano_cost() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");

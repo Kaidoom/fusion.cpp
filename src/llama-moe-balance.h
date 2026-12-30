@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -61,6 +62,23 @@ inline bool llama_moe_nano_layout(const std::vector<ggml_tensor *> & experts) {
     return up->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_MXFP4 &&
            up->ne[0] == 768 && up->ne[1] == 4096 && up->ne[2] == 512 && up->ne[3] == 1 &&
            down->ne[0] == 4096 && down->ne[1] == 768 && down->ne[2] == 512 && down->ne[3] == 1;
+}
+
+// Later Nano layers share more experts across the two verification tokens. Weight each
+// borrowed slot by 8/5 when splitting layers, leaving more persistent slots per early layer.
+inline int32_t llama_moe_nano_borrow(int32_t layers, int32_t slots, int32_t available, float cpu_share) {
+    // Small pools need the proportional split. Keep at least 48 slots per moved layer.
+    if (layers != 28 || cpu_share < 0.5f || cpu_share > 0.85f || slots + int64_t(available) < 64*layers) {
+        return 0;
+    }
+    const int32_t moved = (int32_t) std::lround(layers*8.0*available / (5.0*slots + 8.0*available));
+    return available >= 48*moved ? moved : 0;
+}
+
+inline double llama_moe_eviction_score(int64_t age, int frequency_class, bool prefer_recent) {
+    // Squaring the age ranks by age/sqrt(2^class) without a square root.
+    const double elapsed = (double) age;
+    return std::ldexp(prefer_recent ? elapsed*elapsed : elapsed, -frequency_class);
 }
 
 // plan() has already installed the new slots. Hide them from the first pass and skip CPU routes in both.

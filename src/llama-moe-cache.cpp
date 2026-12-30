@@ -49,7 +49,7 @@ namespace {
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
-// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
+// victim: an empty slot or the oldest eligible slot from the list with the highest eviction score
 struct moe_cache_lru {
     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
     static constexpr float crf_half_life = 128.0f; // tokens
@@ -80,6 +80,7 @@ struct moe_cache_lru {
     uint32_t seen_gen = 0;
     std::vector<uint32_t> frequency;
     bool prefer_reused = false;
+    bool prefer_recent = false;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
@@ -233,7 +234,7 @@ struct moe_cache_lru {
                 return s; // unused slot
             }
             const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
+            const double score = llama_moe_eviction_score(age, c, prefer_recent);
             if (score > res_score) {
                 res       = s;
                 res_score = score;
@@ -2850,7 +2851,15 @@ struct llama_moe_cache::impl {
         }
         const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, (int64_t) n_layers*n_expert);
         // Extra persistent slots should benefit the same layers after the workspace split.
-        const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/((double) gs.split_slots + n_fit)));
+        const int32_t proportional = (int32_t) std::lround((double) n_layers*n_fit/((double) gs.split_slots + n_fit));
+        int32_t n_move = std::min(n_layers - n_keep, proportional);
+        if (nano_early) {
+            const char * weighted = getenv("LLAMA_MOE_LAYER_BUDGET");
+            if (!weighted || atoi(weighted) == 1) {
+                const int32_t target = llama_moe_nano_borrow(n_layers, gs.n_slots, n_fit, cpu_share);
+                n_move = std::min(n_layers - n_keep, std::max(n_move, target));
+            }
+        }
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
         const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
         if (n_fit < n_min || n_move < 1) {
@@ -2882,6 +2891,8 @@ struct llama_moe_cache::impl {
             reset_group(gs);
         }
         gb.lru.init(layers.size(), n_expert, gb.n_slots);
+        // Both groups use host routing. Keep the device lookup and host-tier LRU unchanged.
+        gs.lru.prefer_recent = gb.lru.prefer_recent = n_move > proportional;
 
         const int32_t ib = (int32_t) groups.size();
         groups.push_back(std::move(gb));
@@ -2909,6 +2920,7 @@ struct llama_moe_cache::impl {
         }
         group & gb = groups[b.ig];
         group & gs = groups[b.ig_src];
+        gs.lru.prefer_recent = false;
         // the source holds none of their experts (see borrow_create), so only these layers start empty
         reset_layers(gs, gb.layers);
         for (int32_t il : gb.layers) {

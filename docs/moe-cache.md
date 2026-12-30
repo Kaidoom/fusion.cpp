@@ -84,6 +84,14 @@ FlashNext uses the fast path by default for 2,560 values per row, ten routes per
 
 Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
 
+### Nano layer budgets
+
+For Nano MXFP4 with 28 routed layers, `LLAMA_MOE_BALANCE=2`, `LLAMA_MOE_REUSE=1`, `LLAMA_MOE_SHARED=2`, `GGML_CPU_SPARSE_FFN=2`, `GGML_CUDA_MOE_OVERLAP=1` and `LLAMA_MOE_BORROW=1`, the CUDA host planner can give the early layers more persistent cache space. It counts each borrowed slot as 1.6 slots when deciding how many later layers share the prefill workspace. The actual slot count and CPU share stay unchanged.
+
+This policy applies to CPU shares from 0.5 to 0.85 with at least 64 slots per routed layer on average across both pools and 48 per moved layer in the borrowed pool. When the split moves extra layers, both pools rank eviction candidates by age squared divided by two to the power of the frequency class. This gives recent use more weight. The planner still protects all routes in the current batch and prioritizes misses shared by multiple tokens for upload.
+
+Set `LLAMA_MOE_LAYER_BUDGET=0` to restore the proportional split and normal eviction rule. Changing the split can change which experts run on each device and therefore the sampled output.
+
 ### Sharing the GPU budget with Nano MTP
 
 On a single discrete CUDA GPU, the server can keep part of a separate Nano MXFP4 draft's experts in VRAM. This example uses one slot and one MTP proposal per round.
