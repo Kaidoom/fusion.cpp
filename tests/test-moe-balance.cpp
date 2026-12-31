@@ -172,8 +172,91 @@ static bool test_cost() {
            policy.owed == before;
 }
 
+static bool test_nano_iq_budget() {
+    struct pool {
+        std::vector<ggml_tensor *> ref;
+        std::vector<int32_t> layers;
+        size_t bytes;
+        int32_t n_slots;
+    };
+    ggml_tensor iq3s = {}, iq3xxs = {}, iq2s = {}, iq2xxs = {};
+    iq3s.type   = GGML_TYPE_IQ3_S;
+    iq3xxs.type = GGML_TYPE_IQ3_XXS;
+    iq2s.type   = GGML_TYPE_IQ2_S;
+    iq2xxs.type = GGML_TYPE_IQ2_XXS;
+    const std::vector<pool> original = {
+        { { &iq3s,   &iq3xxs }, { 3, 7, 12, 13, 14, 15, 17, 19, 22, 24, 25, 29, 34, 36, 37 }, 2555904, 1000 },
+        { { &iq2xxs, &iq2s   }, { 4 },          1818624, 119 },
+        { { &iq3xxs, &iq2s   }, { 5, 32 },      2211840, 239 },
+        { { &iq3xxs, &iq3xxs }, { 8, 10, 23 },  2408448, 359 },
+        { { &iq3xxs, &iq3s   }, { 9 },          2555904, 119 },
+        { { &iq3s,   &iq2s   }, { 18, 30, 33 }, 2359296, 359 },
+        { { &iq3s,   &iq3s   }, { 20, 27, 28 }, 2703360, 359 },
+    };
+    auto size = [](const pool & p, int32_t n) { return p.bytes*(n + 1); };
+    auto groups = original;
+    if (!llama_moe_nano_iq_slots(groups, size)) {
+        return false;
+    }
+    const int32_t expected[] = { 860, 239, 279, 459, 179, 259, 319 };
+    size_t before = 0;
+    size_t after  = 0;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].n_slots != expected[i]) {
+            return false;
+        }
+        before += size(original[i], original[i].n_slots);
+        after  += size(groups[i], groups[i].n_slots);
+    }
+
+    auto fallback = [](std::vector<pool> pools, auto bytes) {
+        const auto saved = pools;
+        return !llama_moe_nano_iq_slots(pools, bytes) &&
+               std::equal(pools.begin(), pools.end(), saved.begin(), [](const pool & a, const pool & b) {
+                   return a.n_slots == b.n_slots;
+               });
+    };
+    groups = original;
+    std::swap(groups[0].ref, groups[4].ref);
+    if (after > before || !fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups[0].layers.back() = 38;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups[4].n_slots = 79;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups[5].n_slots = 299;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups[1].n_slots = 400;
+    if (!fallback(groups, size)) {
+        return false;
+    }
+    groups = original;
+    groups.pop_back();
+    return fallback(groups, size) && fallback(original, [&](const pool & p, int32_t n) {
+        return size(p, n) + (p.layers.front() == 4 && n > 200 ? 2*1024*1024 : 0);
+    });
+}
+
 static bool test_nano_borrow() {
-    if (llama_moe_nano_borrow(28, 1898, 461, 0.825f) != 8 ||
+    if (llama_moe_nano_borrow(15, 860, 747, 0.85f, true) != 9 ||
+        llama_moe_nano_borrow(15, 860, 747, 0.90f, true) != 9 ||
+        llama_moe_nano_borrow(15, 860, 747, 0.91f, true) != 0 ||
+        llama_moe_nano_borrow(15, 571, 873, 0.90f, true) != 10 ||
+        llama_moe_nano_borrow(15, 400, 550, 0.90f, true) != 0 ||
+        llama_moe_nano_borrow(15, 860, 747, 0.75f, true) != 0 ||
+        llama_moe_nano_borrow(15, 860, 747, 0.90f) != 0 ||
+        llama_moe_nano_borrow(28, 1898, 461, 0.825f) != 8 ||
         llama_moe_nano_borrow(28, 1506, 650, 0.825f) != 11 ||
         llama_moe_nano_borrow(28, 1200, 454, 0.825f) != 0 ||
         llama_moe_nano_borrow(28, 2000, 128, 0.825f) != 0 ||
@@ -352,7 +435,7 @@ static bool test_layer_budget() {
 
 int main() {
     if (!test_qwen4_layouts() || !test_nano_layout() || !test_split_slots() || !test_cost() || !test_quota(10, 512, 2048*1024) ||
-            !test_nano_cost() || !test_nano_bypass() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
+            !test_nano_iq_budget() || !test_nano_cost() || !test_nano_bypass() || !test_nano_borrow() || !test_quota(10, 512, 3264*1024, true) ||
             !test_nano_bursts() || !test_quota(10, 512, 3264*1024, true, true) ||
             !test_quota(10, 512, 3264*1024) || !test_quota(8, 256, 1320*1024) ||
             !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {

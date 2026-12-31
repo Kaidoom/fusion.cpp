@@ -97,9 +97,19 @@ On one CUDA GPU, set `LLAMA_MOE_REUSE=1` and `LLAMA_MOE_BALANCE=2` with a CPU mi
 
 Set `GGML_CUDA_MOE_OVERLAP=1` to overlap pinned expert uploads with cached work during two-token verification. As on MXFP4, the second pass waits for the copies before reading new slots. On Ada, the matrix-vector kernels group rows by route. For Zen 5 builds, `GGML_CPU_SPARSE_FFN=2` fuses the up projection, capped squared ReLU and down projection for one or two tokens. Other CPUs retain the generic computation. The CPU kernel uses CUDA-style activation groups and can change sampled output.
 
-For a comparison with the original scheduler and CPU path, set `LLAMA_MOE_BALANCE=0` and `GGML_CPU_SPARSE_FFN=0`. The weighted layer split and mode 3 below apply only to MXFP4. An MXFP4 MTP draft still works with an IQ target, but its Q8_0 embedding and output cannot share the IQ3_S file's BF16 embedding and Q4_K output.
+For a comparison with the original scheduler and CPU path, set `LLAMA_MOE_BALANCE=0` and `GGML_CPU_SPARSE_FFN=0`. Mode 3 applies only to MXFP4. An MXFP4 MTP draft still works with an IQ target, but its Q8_0 embedding and output cannot share the IQ3_S file's BF16 embedding and Q4_K output.
 
 ### Nano layer budgets
+
+#### GSQ-RCO IQ3_S
+
+With the mixed IQ settings above, set `LLAMA_MOE_SHARED=2` and `LLAMA_MOE_BORROW=1`. The weighted policy supports `--moe-cache-cpu-share` from 0.85 to 0.90. Lower CPU shares can increase the number of GPU uploads. The server logs `applied Nano IQ3_S layer budgets` when the planner recognizes all seven pools and their layer assignments.
+
+Early layers such as 4 and 9 often spend more time computing misses on the CPU. The planner gives their pools more slots and moves more late layers from the largest pool into the prefill workspace during generation. It checks the combined size of all seven persistent banks, including alignment and guard slots. No pool gives up more than a third of its slots. Small caches and other layer layouts keep the proportional allocation.
+
+The workspace split uses the same 1.6 weighting and recency rule as MXFP4. For IQ the planner caps the extra movement at one layer per 80 borrowed slots. The CPU miss quota and MTP settings stay unchanged. Set `LLAMA_MOE_LAYER_BUDGET=0` to compare with proportional allocation. Compare both time per draft and decode throughput because the new placement can change sampling and draft acceptance.
+
+#### MXFP4
 
 For Nano MXFP4 with 28 routed layers, `LLAMA_MOE_BALANCE=2`, `LLAMA_MOE_REUSE=1`, `LLAMA_MOE_SHARED=2`, `GGML_CPU_SPARSE_FFN=2`, `GGML_CUDA_MOE_OVERLAP=1` and `LLAMA_MOE_BORROW=1`, the CUDA host planner can give the early layers more persistent cache space. It counts each borrowed slot as 1.6 slots when deciding how many later layers share the prefill workspace. The actual slot count and CPU share stay unchanged.
 

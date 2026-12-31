@@ -1216,6 +1216,7 @@ struct llama_moe_cache::impl {
     bool balance = false;
     bool nano_early = false;
     bool nano_bypass = false;
+    bool nano_iq_weighted = false;
     size_t balanced = 0;
     size_t to_cpu = 0;
     size_t to_gpu = 0;
@@ -1456,13 +1457,16 @@ struct llama_moe_cache::impl {
         const bool qwen4_overlap = qwen4 && (overlap ? atoi(overlap) == 1 :
                 groups.size() == 1 && groups.front().ref.front()->type == GGML_TYPE_IQ4_XS);
         const bool nano_overlap = nano && overlap && atoi(overlap) == 1;
+        bool nano_iq_budget = false;
         if (balance && ((flash && n_layer_main == 48 && calibrated_share) || qwen4_overlap || nano_overlap)) {
             auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             upload_moe = (upload_moe_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_upload_moe_async");
             overlap_tokens = nano ? 2 : (qwen4 ? 4 : 3);
             const char * shared = getenv("LLAMA_MOE_SHARED");
             const char * sparse = getenv("GGML_CPU_SPARSE_FFN");
-            nano_early = nano_cost && nano_overlap && upload_moe && shared && atoi(shared) == 2 && sparse && atoi(sparse) == 2;
+            const bool nano_ready = nano_overlap && upload_moe && shared && atoi(shared) == 2 && sparse && atoi(sparse) == 2;
+            nano_early = nano_cost && nano_ready;
+            nano_iq_budget = nano_iq && mode == 2 && nano_ready && llama_moe_nano_iq_share(cpu_share);
             nano_bypass = nano_early && mode == 3;
         }
 
@@ -1609,6 +1613,13 @@ struct llama_moe_cache::impl {
             const bool applied = llama_moe_balance_slots(groups, alloc_size);
             if (applied && !no_alloc) {
                 LLAMA_LOG_INFO("%s: applied FlashNext IQ3_S layer budgets\n", __func__);
+            }
+        }
+
+        if (nano_iq_budget && borrower && (!weighted || atoi(weighted) == 1)) {
+            nano_iq_weighted = llama_moe_nano_iq_slots(groups, alloc_size);
+            if (nano_iq_weighted && !no_alloc) {
+                LLAMA_LOG_INFO("%s: applied Nano IQ3_S layer budgets\n", __func__);
             }
         }
 
@@ -2868,10 +2879,10 @@ struct llama_moe_cache::impl {
         // Extra persistent slots should benefit the same layers after the workspace split.
         const int32_t proportional = (int32_t) std::lround((double) n_layers*n_fit/((double) gs.split_slots + n_fit));
         int32_t n_move = std::min(n_layers - n_keep, proportional);
-        if (nano_early) {
+        if (nano_early || nano_iq_weighted) {
             const char * weighted = getenv("LLAMA_MOE_LAYER_BUDGET");
             if (!weighted || atoi(weighted) == 1) {
-                const int32_t target = llama_moe_nano_borrow(n_layers, gs.n_slots, n_fit, cpu_share);
+                const int32_t target = llama_moe_nano_borrow(n_layers, gs.n_slots, n_fit, cpu_share, nano_iq_weighted);
                 n_move = std::min(n_layers - n_keep, std::max(n_move, target));
             }
         }

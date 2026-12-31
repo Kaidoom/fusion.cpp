@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <iterator>
 #include <vector>
 
@@ -73,14 +74,69 @@ inline bool llama_moe_nano_layout(const std::vector<ggml_tensor *> & experts, bo
            (down->type == GGML_TYPE_IQ3_S || down->type == GGML_TYPE_IQ3_XXS || down->type == GGML_TYPE_IQ2_S);
 }
 
+inline bool llama_moe_nano_iq_share(float cpu_share) {
+    return cpu_share >= 0.85f && cpu_share <= 0.90f;
+}
+
+// In Nano GSQ-RCO, several early layers have small pools and run out of cached experts first.
+// Match the projections as well as the layers. Two pairs have identical byte counts.
+template<class Group, class Size>
+bool llama_moe_nano_iq_slots(std::vector<Group> & groups, Size alloc_size) {
+    static constexpr struct {
+        ggml_type up;
+        ggml_type down;
+        int32_t delta;
+        std::initializer_list<int32_t> layers;
+    } profile[] = {
+        { GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_XXS, -140, { 3, 7, 12, 13, 14, 15, 17, 19, 22, 24, 25, 29, 34, 36, 37 } },
+        { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,    120, { 4 } },
+        { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S,     40, { 5, 32 } },
+        { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS,  100, { 8, 10, 23 } },
+        { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,     60, { 9 } },
+        { GGML_TYPE_IQ3_S,   GGML_TYPE_IQ2_S,   -100, { 18, 30, 33 } },
+        { GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,    -40, { 20, 27, 28 } },
+    };
+    if (groups.size() != std::size(profile)) {
+        return false;
+    }
+
+    // Limit each donor to a third of its slots and check all padded bank sizes before committing.
+    std::size_t before = 0;
+    std::size_t after  = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const auto & g = groups[i];
+        const auto & p = profile[i];
+        const int32_t slots = g.n_slots;
+        if (g.ref.size() != 2 || g.ref[0]->type != p.up || g.ref[1]->type != p.down ||
+                !std::equal(g.layers.begin(), g.layers.end(), p.layers.begin(), p.layers.end()) ||
+                slots < 80 || slots < -3*p.delta || slots + p.delta > (int32_t) p.layers.size()*512) {
+            return false;
+        }
+        before += alloc_size(g, g.n_slots);
+        after  += alloc_size(g, g.n_slots + p.delta);
+    }
+    if (after > before) {
+        return false;
+    }
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        groups[i].n_slots += profile[i].delta;
+    }
+    return true;
+}
+
 // Later Nano layers share more experts across the two verification tokens. Weight each
 // borrowed slot by 8/5 when splitting layers, leaving more persistent slots per early layer.
-inline int32_t llama_moe_nano_borrow(int32_t layers, int32_t slots, int32_t available, float cpu_share) {
-    // Small pools need the proportional split. Keep at least 48 slots per moved layer.
-    if (layers != 28 || cpu_share < 0.5f || cpu_share > 0.85f || slots + int64_t(available) < 64*layers) {
+inline int32_t llama_moe_nano_borrow(int32_t layers, int32_t slots, int32_t available, float cpu_share, bool mixed_iq = false) {
+    // Only the largest of the seven IQ pools borrows space. Keep more slots per IQ layer.
+    const bool supported = mixed_iq ? layers == 15 && llama_moe_nano_iq_share(cpu_share) :
+                                      layers == 28 && cpu_share >= 0.5f && cpu_share <= 0.85f;
+    if (!supported || slots + int64_t(available) < 64*layers) {
         return 0;
     }
     const int32_t moved = (int32_t) std::lround(layers*8.0*available / (5.0*slots + 8.0*available));
+    if (mixed_iq) {
+        return std::min(moved, available/80);
+    }
     return available >= 48*moved ? moved : 0;
 }
 
