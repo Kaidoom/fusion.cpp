@@ -1213,7 +1213,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const block_q8_1 * packed_src1) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -1311,7 +1311,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    const void * src1_q8_1_d = packed_src1 ? packed_src1 : ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;

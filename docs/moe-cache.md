@@ -90,6 +90,10 @@ On NVIDIA Ada (SM 89), both Nano MXFP4 and mixed IQ experts can use a specialize
 
 Dispatch is automatic for packed route IDs, contiguous expert banks and F32 outputs. The up projection shares its activation across the ten routes of each token. The down projection has a separate activation for each route. A negative route ID still writes zeros. Other devices, shapes and strides keep their existing paths.
 
+For Nano MXFP4 and mixed IQ models, the CUDA backend can pack the capped squared ReLU directly into the Q8_1 input of the down projection. This saves one CUDA launch and avoids writing and reading a 320 KiB F32 intermediate per eligible pass. The down projection uses the same 90 KiB of temporary Q8_1 storage as before. The model weights, KV cache and MoE slot budget stay unchanged.
+
+This fusion runs automatically on SM 89 for two tokens and ten routes when the down projection is the only consumer. It keeps the F32 result if it is requested as output or used elsewhere. Other batch sizes, incompatible projections and pending dependencies retain the separate operations.
+
 ### Nano mixed IQ experts
 
 Nano GSQ-RCO IQ3_S uses two expert projections, with 768 inputs, 4096 intermediate values, 512 experts per layer and ten routes per token. Fusion enables dynamic scheduling only if every IQ expert pool uses one of the following pairs.

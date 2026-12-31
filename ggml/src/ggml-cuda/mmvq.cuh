@@ -11,8 +11,10 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 // based on the quantization type and GPU architecture (compute capability).
 int ggml_cuda_mmvq_get_mmid_max_batch(ggml_type type, int cc);
 
+// packed_src1 optionally supplies all padded Q8_1 rows of src1 on the current stream.
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
-    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr,
+    const block_q8_1 * packed_src1 = nullptr);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 void ggml_cuda_nano_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * q, const ggml_tensor * k,

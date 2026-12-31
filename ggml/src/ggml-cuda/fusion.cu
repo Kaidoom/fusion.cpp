@@ -7,6 +7,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2251,6 +2252,49 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The capped squared ReLU can write MMVQ's Q8_1 input directly when no other
+// consumer needs its F32 result. Both launches stay on the same stream.
+static bool ggml_cuda_try_fuse_nano_activation(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+    if (i + 5 >= graph->n_nodes || !ggml_node_has_n_uses(graph, i + 4, 1)) {
+        return false;
+    }
+    ggml_tensor * down = graph->nodes[i + 5];
+    ggml_tensor * sqr  = graph->nodes[i + 4];
+    if (down->op != GGML_OP_MUL_MAT_ID || !(down->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            down->src[1] != sqr || down->src[3] || down->src[4] || down->type != GGML_TYPE_F32 ||
+            sqr->ne[0] != 4096 || sqr->ne[1] != 10 || sqr->ne[2] != 2 || sqr->ne[3] != 1 ||
+            down->ne[0] != 768 || down->ne[1] != 10 || down->ne[2] != 2 || down->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * w = down->src[0];
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (cc != GGML_CUDA_CC_ADA_LOVELACE || !ctx->stream_context().concurrent_events.empty() ||
+            (w->type != GGML_TYPE_MXFP4 && w->type != GGML_TYPE_IQ3_S &&
+             w->type != GGML_TYPE_IQ3_XXS && w->type != GGML_TYPE_IQ2_S) ||
+            down->ne[2] > ggml_cuda_mmvq_get_mmid_max_batch(w->type, cc) ||
+            ggml_cuda_should_use_mmq_few(w, sqr, down->src[2], down, cc)) {
+        return false;
+    }
+
+    // The down projection must not cross an upload wait. Its output can
+    // reuse the activation input once the first kernel has packed all rows.
+    const int last = i + 5;
+    const auto & streams = ctx->stream_context();
+    if ((streams.moe_graph && streams.moe_join == last) || ggml_cuda_internal_async_reads(*ctx, down) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 6, &last, 1, graph->nodes[i]->src[0], true)) {
+        return false;
+    }
+
+    static_assert(4096 % MATRIX_ROW_PADDING == 0);
+    ggml_cuda_pool_alloc<block_q8_1> packed(ctx->pool(), ggml_nelements(sqr) / QK8_1);
+    ggml_cuda_op_softcap(*ctx, graph->nodes[i + 2], graph->nodes[i], sqr, packed.get());
+    ggml_cuda_mul_mat_vec_q(*ctx, w, sqr, down->src[2], down, nullptr, packed.get());
+    return true;
+}
+#endif
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2858,6 +2902,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 sqr = dst;
             }
         }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (sqr && ggml_cuda_try_fuse_nano_activation(cuda_ctx, cgraph, i)) {
+            return 5;
+        }
+#endif
         ggml_cuda_op_softcap(*cuda_ctx, cap, node, sqr);
         return sqr ? 4 : 2;
     }

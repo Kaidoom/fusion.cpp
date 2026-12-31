@@ -404,7 +404,9 @@ struct test_sparse_ffn : public test_case {
             auto * down = ggml_new_tensor_3d(ctx, down_type, 4096, width, n_experts());
             auto * a = ggml_mul_mat_id(ctx, up, x, ids);
             auto * cap = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f/16.0f)), 16.0f);
-            return ggml_mul_mat_id(ctx, down, ggml_sqr(ctx, ggml_relu(ctx, cap)), ids);
+            auto * act = ggml_sqr(ctx, ggml_relu(ctx, cap));
+            auto * out = ggml_mul_mat_id(ctx, down, act, ids);
+            return keep_act ? ggml_concat(ctx, out, act, 0) : out;
         }
         auto * gate = ggml_new_tensor_3d(ctx, gate_type, width, hidden, n_experts());
         auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, hidden, n_experts());
@@ -4422,6 +4424,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 3, 3, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 2, 3, GGML_TYPE_F32, 2560));
+    // Cover the two-token CUDA path independently of the CPU fusion mode.
+    test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 2, 5, GGML_TYPE_F32, 768));
+    test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, 2, 5, GGML_TYPE_F32, 768));
+    test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 2, 0, GGML_TYPE_F32, 768));
+    test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, 2, 5, GGML_TYPE_F32, 768, true));
     const char * sparse_mode = getenv("GGML_CPU_SPARSE_FFN");
     if (sparse_mode && atoi(sparse_mode) == 2) {
         for (int routes : {0, 1, 3, 10}) {
