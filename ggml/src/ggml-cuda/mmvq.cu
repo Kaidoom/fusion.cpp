@@ -483,6 +483,83 @@ void ggml_cuda_nano_qkv(ggml_backend_cuda_context & ctx, const ggml_tensor * q, 
 #endif
 
 // Dedicated MoE multi-token kernel.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Four 17-byte MXFP4 blocks occupy 17 aligned words. Extract the two words for
+// this lane with a funnel shift, including a full word shift for block three.
+static __device__ __forceinline__ float nano_dot_mxfp4(
+        const void * vx, const block_q8_1 * y, const int block, const int iqs) {
+    static_assert(sizeof(block_mxfp4) == 17 && QI_MXFP4 == 4);
+    const uint32_t * p = (const uint32_t *) vx + 4*block + block/4;
+    const int shift = 8*(block % 4);
+    const uint8_t scale = p[0] >> shift;
+    const int * q = (const int *) y->qs + iqs;
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int packed = __funnelshift_rc(p[iqs + i], p[iqs + i + 1], shift + 8);
+        const int2 v = get_int_from_table_16(packed, kvalues_mxfp4);
+        sum = ggml_cuda_dp4a(v.x, q[i],     sum);
+        sum = ggml_cuda_dp4a(v.y, q[i + 4], sum);
+    }
+    const float d = ggml_cuda_e8m0_to_fp32(scale) * 0.5f * __low2float(y->ds);
+    return d * sum;
+}
+
+// Two verification tokens, ten routes each. The up projection shares an input
+// across all routes of a token. The down projection has one input per route.
+template <ggml_type type, int cols, int rows, int warps>
+static __global__ void ggml_cuda_mmvq_nano(
+        const void * GGML_CUDA_RESTRICT vx, const block_q8_1 * GGML_CUDA_RESTRICT vy,
+        const int32_t * GGML_CUDA_RESTRICT ids, float * GGML_CUDA_RESTRICT dst) {
+    constexpr auto config = ggml_cuda_mmvq_get_config_moe(type, 1, GGML_CUDA_MMVQ_K_DEFAULT);
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = config.vdr;
+    constexpr int nrows  = cols == 768 ? 4096 : 768;
+    constexpr int blocks = cols/qk;
+    static_assert(cols % qk == 0 && (type != GGML_TYPE_MXFP4 || blocks % 4 == 0));
+    static_assert(nrows % (rows*warps) == 0 && qi % vdr == 0 && (32*vdr) % qi == 0);
+
+    const int row   = (blockIdx.z*warps + threadIdx.y)*rows;
+    const int route = blockIdx.y*10 + blockIdx.x;
+    const int lane  = threadIdx.x;
+    ggml_cuda_pdl_sync();
+    const int id = ids[route];
+    float * out = dst + route*nrows + row;
+    if (id < 0) {
+        if (lane < rows) {
+            out[lane] = 0.0f;
+        }
+        return;
+    }
+
+    const block_q8_1 * y = vy + (cols == 768 ? blockIdx.y : route)*(GGML_PAD(cols, MATRIX_ROW_PADDING)/QK8_1);
+    const auto * x = (const char *) vx + size_t(id)*nrows*blocks*ggml_cuda_type_traits<type>::bs;
+    const int iqs = vdr*(lane % (qi/vdr));
+    float sum[rows] = {};
+#pragma unroll
+    for (int b = lane/(qi/vdr); b < blocks; b += 32*vdr/qi) {
+        const block_q8_1 * input = y + b*(qk/QK8_1);
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            if constexpr (type == GGML_TYPE_MXFP4 && cols == 4096 && vdr == 2) {
+                sum[r] += nano_dot_mxfp4(x, input, (row + r)*blocks + b, iqs);
+            } else {
+                sum[r] += config.get_vec_dot()(x, input, (row + r)*blocks + b, iqs);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        sum[r] = warp_reduce_sum<32>(sum[r]);
+    }
+    if (lane < rows) {
+        out[lane] = sum[lane];
+    }
+}
+#endif
+
 // The default grid covers row groups and channels, with one warp per token.
 // With warps_per_route, the grid covers channels, tokens and row tiles. Each warp handles a row group.
 // No shared memory reduction needed since each warp works alone.
@@ -695,6 +772,35 @@ static void ggml_cuda_mmvq_moe_launch(
                 nblocks_rows % warps_per_route == 0 &&
                 type_dst == GGML_TYPE_F32 && !has_fusion && !fusion.shared_up &&
                 ((ncols_x == 768 && nrows_x == 4096) || (ncols_x == 4096 && nrows_x == 768))) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // Use fixed strides only for dense banks and packed route IDs.
+            constexpr int qk = ggml_cuda_type_traits<type>::qk;
+            const bool up = ncols_x == 768;
+            if (nchannels_y.z == (up ? 1u : 10u) && ids_stride == 10 &&
+                    stride_row_x == ncols_x/qk && stride_channel_x == nrows_x*stride_row_x &&
+                    stride_channel_y == GGML_PAD(ncols_x, MATRIX_ROW_PADDING)/QK8_1 &&
+                    stride_col_y == nchannels_y.z*stride_channel_y &&
+                    stride_channel_dst == nrows_x && stride_col_dst == 10*nrows_x &&
+                    (type != GGML_TYPE_MXFP4 || (uintptr_t) vx % alignof(uint32_t) == 0)) {
+                // Use more rows for short IQ dot products. Use fewer rows for long down projections to limit register pressure.
+                auto launch_nano = [&](auto k) {
+                    constexpr int cols = decltype(k)::value;
+                    constexpr int rows_up = type == GGML_TYPE_MXFP4 ? 2 : 4;
+                    constexpr int rows_down = type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS ? 2 : 1;
+                    constexpr int rows = cols == 768 ? rows_up : rows_down;
+                    launch_params.block_nums = dim3(nchannels_dst, ncols_dst, nrows_x / (rows*warps_per_route));
+                    launch_params.block_dims = dim3(warp_size, warps_per_route);
+                    ggml_cuda_kernel_launch(ggml_cuda_mmvq_nano<type, cols, rows, warps_per_route>, launch_params,
+                            vx, (const block_q8_1 *) vy, ids, (float *) dst);
+                };
+                if (up) {
+                    launch_nano(std::integral_constant<int, 768>{});
+                } else {
+                    launch_nano(std::integral_constant<int, 4096>{});
+                }
+                return;
+            }
+#endif
             launch_params.block_nums = dim3(nchannels_dst, ncols_dst, nblocks_rows / warps_per_route);
             launch_params.block_dims = dim3(warp_size, warps_per_route);
             launch(ggml_cuda_mmvq_moe_kernel<type, rows_per_block, false, GGML_TYPE_F32, warps_per_route>, (float *) dst);

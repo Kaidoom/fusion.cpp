@@ -84,6 +84,12 @@ FlashNext uses the fast path by default for 2,560 values per row, ten routes per
 
 Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with the full transfer. Keep the cache budget, CPU share, prompt and draft depth fixed. Compare time per verification round as well as generation speed, since different samples can change draft acceptance.
 
+### Nano two-token CUDA verification
+
+On NVIDIA Ada (SM 89), both Nano MXFP4 and mixed IQ experts can use a specialized matrix-vector kernel for two tokens with ten routes each. The kernel uses the fixed 768 by 4096 up projection and 4096 by 768 down projection to select the number of output rows per warp. For the MXFP4 down projection it reads aligned words from the existing 17-byte blocks. This needs no weight conversion or extra cache space.
+
+Dispatch is automatic for packed route IDs, contiguous expert banks and F32 outputs. The up projection shares its activation across the ten routes of each token. The down projection has a separate activation for each route. A negative route ID still writes zeros. Other devices, shapes and strides keep their existing paths.
+
 ### Nano mixed IQ experts
 
 Nano GSQ-RCO IQ3_S uses two expert projections, with 768 inputs, 4096 intermediate values, 512 experts per layer and ten routes per token. Fusion enables dynamic scheduling only if every IQ expert pool uses one of the following pairs.
