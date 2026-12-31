@@ -391,7 +391,7 @@ struct test_sparse_ffn : public test_case {
         return 5e-4;
     }
 
-    int n_experts() const { return gate_type == GGML_TYPE_MXFP4 ? 16 : 64; }
+    int n_experts() const { return width == 768 ? 16 : 64; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int hidden = width == 2048 ? 512 : (tokens == 3 ? 640 : 128);
@@ -399,7 +399,7 @@ struct test_sparse_ffn : public test_case {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, tokens);
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tokens);
         ggml_set_name(ids, "routes");
-        if (gate_type == GGML_TYPE_MXFP4) {
+        if (width == 768) {
             auto * up   = ggml_new_tensor_3d(ctx, gate_type, width, 4096, n_experts());
             auto * down = ggml_new_tensor_3d(ctx, down_type, 4096, width, n_experts());
             auto * a = ggml_mul_mat_id(ctx, up, x, ids);
@@ -424,7 +424,7 @@ struct test_sparse_ffn : public test_case {
         std::vector<int32_t> values(ggml_nelements(ids), -1);
         for (size_t i = 0; i < values.size(); ++i) {
             if (int(i % ids->ne[0]) < routes) {
-                values[i] = gate_type == GGML_TYPE_MXFP4 ? (i % 10)*3 % n_experts() : (i % 5)*13;
+                values[i] = width == 768 ? (i % 10)*3 % n_experts() : (i % 5)*13;
             }
         }
         ggml_backend_tensor_set(ids, values.data(), 0, ggml_nbytes(ids));
@@ -4426,6 +4426,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     if (sparse_mode && atoi(sparse_mode) == 2) {
         for (int routes : {0, 1, 3, 10}) {
             test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, routes <= 1 ? 1 : 2, routes, GGML_TYPE_F32, 768));
+        }
+        for (ggml_type up : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS}) {
+            for (ggml_type down : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S}) {
+                if (up == GGML_TYPE_IQ2_XXS && down != GGML_TYPE_IQ2_S) {
+                    continue;
+                }
+                for (int tokens : {1, 2}) {
+                    test_cases.emplace_back(new test_sparse_ffn(up, down, tokens, tokens == 1 ? 1 : 3, GGML_TYPE_F32, 768));
+                }
+            }
         }
         for (int routes : {0, 1, 3, 8}) {
             test_cases.emplace_back(new test_sparse_ffn(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, routes <= 1 ? 1 : 4, routes, GGML_TYPE_F32, 2048));

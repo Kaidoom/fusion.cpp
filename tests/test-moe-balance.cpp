@@ -95,7 +95,8 @@ static bool test_nano_layout() {
     std::swap(down.ne[0], down.ne[1]);
     const std::vector<ggml_tensor *> pool = { &up, &down };
     if (!llama_moe_nano_layout(pool) || llama_moe_nano_layout({ &down, &up }) ||
-            llama_moe_nano_layout({ &up }) || llama_moe_nano_layout({ &up, &up, &down })) {
+            llama_moe_nano_layout({ &up }) || llama_moe_nano_layout({ &up, &up, &down }) ||
+            llama_moe_nano_layout(pool, true)) {
         return false;
     }
     for (auto * tensor : pool) {
@@ -112,7 +113,19 @@ static bool test_nano_layout() {
             --tensor->ne[i];
         }
     }
-    return true;
+    for (auto u : { GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS }) {
+        up.type = u;
+        for (auto d : { GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S }) {
+            down.type = d;
+            const bool supported = u != GGML_TYPE_IQ2_XXS || d == GGML_TYPE_IQ2_S;
+            if (llama_moe_nano_layout(pool, true) != supported || llama_moe_nano_layout(pool) ||
+                    llama_moe_nano_layout({ &down, &up }, true)) {
+                return false;
+            }
+        }
+    }
+    down.type = GGML_TYPE_MXFP4;
+    return !llama_moe_nano_layout(pool, true) && !llama_moe_nano_layout(pool);
 }
 
 static bool test_split_slots() {
@@ -345,6 +358,12 @@ int main() {
             !test_quota(8, 256, 856*1024) || !test_quota(8, 256, 3264*1024) || !test_layer_budget()) {
         fprintf(stderr, "MoE balancing test failed\n");
         return 1;
+    }
+    // Nano IQ3_S has seven pairs of up/down tensors, with two pairs sharing the same byte count.
+    for (int kib : { 1776, 2160, 2304, 2352, 2496, 2640 }) {
+        if (!test_quota(10, 512, kib*1024)) {
+            return 1;
+        }
     }
     // Combined gate, up and down bytes per expert in the seven Q4_K_S pools.
     for (const int kib : { 1216, 1424, 1456, 1632, 1664, 1696, 1728 }) {

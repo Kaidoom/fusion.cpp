@@ -3430,18 +3430,20 @@ static inline void iq3_transpose(const __m512i cols[4], __m512i weights[4]) {
     weights[3] = _mm512_unpackhi_epi16(hi01, hi23);
 }
 
+static inline __m256i iq_xxs_signs(__m256i bits) {
+    // Four 7-bit sign fields and a 4-bit scale per word. Restore the even parity bit of each field.
+    const __m256i offsets = _mm256_set1_epi64x(0x352e2720150e0700);
+    const __m256i low = _mm256_and_si256(_mm256_multishift_epi64_epi8(offsets, bits), _mm256_set1_epi8(127));
+    const __m256i parity = _mm256_slli_epi16(_mm256_popcnt_epi8(low), 7);
+    return _mm256_or_si256(low, _mm256_and_si256(parity, _mm256_set1_epi8(-128)));
+}
+
 static inline __m256i iq3_xxs_decode(const block_iq3_xxs * x, __m512i cols[4], __m256i bits) {
     const __m512i indices = _mm512_loadu_si512(x->qs);
     for (int k = 0; k < 4; ++k) {
         cols[k] = iq3_lookup(iq3xxs_cols[k], indices);
     }
-
-    // Four 7-bit sign fields and a 4-bit scale per word. Restore the even parity bit of each field.
-    const __m256i offsets = _mm256_set1_epi64x(0x352e2720150e0700);
-    const __m256i low = _mm256_and_si256(_mm256_multishift_epi64_epi8(offsets, bits), _mm256_set1_epi8(127));
-    const __m256i parity = _mm256_slli_epi16(_mm256_popcnt_epi8(low), 7);
-    const __m256i signs = _mm256_or_si256(low, _mm256_and_si256(parity, _mm256_set1_epi8(-128)));
-    return signs;
+    return iq_xxs_signs(bits);
 }
 
 static inline __m256i iq3_s_decode(const block_iq3_s * x, __m512i cols[4]) {
@@ -4395,9 +4397,7 @@ static inline __m256 sparse_scales(const sparse_q8 * y, ggml_half dx) {
                          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) y->d)));
 }
 
-static inline __m256i sparse_iq3(const __m512i cols[4], __m256i signs, const sparse_q8 * y) {
-    __m512i weights[4];
-    iq3_transpose(cols, weights);
+static inline __m256i sparse_iq_dot(const __m512i weights[4], __m256i signs, const sparse_q8 * y) {
     uint64_t masks[4];
     _mm256_storeu_si256((__m256i *) masks, signs);
     __m512i z[4];
@@ -4408,6 +4408,12 @@ static inline __m256i sparse_iq3(const __m512i cols[4], __m256i signs, const spa
     }
     const __m512i t = sparse_groups(z);
     return _mm512_cvtepi64_epi32(_mm512_add_epi32(t, _mm512_srli_epi64(t, 32)));
+}
+
+static inline __m256i sparse_iq3(const __m512i cols[4], __m256i signs, const sparse_q8 * y) {
+    __m512i weights[4];
+    iq3_transpose(cols, weights);
+    return sparse_iq_dot(weights, signs, y);
 }
 
 static inline __m256i sparse_iq3_scale(__m256i s, __m256i nibble) {
@@ -4473,6 +4479,33 @@ static inline void sparse_iq3_s_impl(DOT_PARAMS, bool single) {
         const __m256i ls = _mm256_srlv_epi32(_mm256_set1_epi32(sc), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28));
         const __m256i p  = sparse_iq3_scale(sparse_iq3(cols, signs, y + i), ls);
         a[i % 4]         = sparse_accumulate(single, sparse_scales(y + i, x[i].d), _mm256_cvtepi32_ps(p), a[i % 4]);
+    }
+    *r = sparse_reduce(a);
+}
+
+static inline void sparse_iq2_xxs_impl(DOT_PARAMS, bool single) {
+    DOT_UNUSED;
+    const block_iq2_xxs * x = vx;
+    const sparse_q8 * y = vy;
+    __m256 a[4] = { 0 };
+    for (int i = 0; i < n / QK_K; ++i) {
+        // Each group interleaves four grid indices with one sign and scale word.
+        const __m512i packed = _mm512_loadu_si512(x[i].qs);
+        const __m256i bits = _mm512_cvtepi64_epi32(_mm512_srli_epi64(packed, 32));
+        const __m256i idx = _mm512_cvtepi64_epi32(packed);
+        uint8_t indices[32];
+        _mm256_storeu_si256((__m256i *) indices, idx);
+        __m512i weights[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) (indices + 8*j)));
+            weights[j] = _mm512_i32gather_epi64(q, iq2xxs_grid, 8);
+        }
+        const __m256i dot = sparse_iq_dot(weights, iq_xxs_signs(bits), y + i);
+        const __m256i p = sparse_iq3_scale(dot, _mm256_srli_epi32(bits, 28));
+        // CUDA truncates the signed product toward zero before applying the two FP16 scales.
+        const __m256i bias = _mm256_srli_epi32(_mm256_srai_epi32(p, 31), 29);
+        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(p, bias), 3);
+        a[i % 4] = sparse_accumulate(single, sparse_scales(y + i, x[i].d), _mm256_cvtepi32_ps(t), a[i % 4]);
     }
     *r = sparse_reduce(a);
 }
@@ -4860,6 +4893,7 @@ static void sparse_mxfp4(DOT_PARAMS) {
         static void fn##_many(DOT_PARAMS) {                  \
             fn##_impl(n, r, bs, vx, bx, vy, by, nrc, false); \
         }
+SPARSE_VARIANTS(sparse_iq2_xxs)
 SPARSE_VARIANTS(sparse_iq2_s)
 SPARSE_VARIANTS(sparse_iq3_s)
 SPARSE_VARIANTS(sparse_iq3_xxs)
@@ -4880,6 +4914,8 @@ ggml_vec_dot_t ggml_sparse_mmvq_dot(enum ggml_type type, int tokens) {
             return tokens == 1 ? sparse_iq3_s_one : sparse_iq3_s_many;
         case GGML_TYPE_IQ3_XXS:
             return tokens == 1 ? sparse_iq3_xxs_one : sparse_iq3_xxs_many;
+        case GGML_TYPE_IQ2_XXS:
+            return tokens == 1 ? sparse_iq2_xxs_one : sparse_iq2_xxs_many;
         case GGML_TYPE_IQ2_S:
             return tokens == 1 ? sparse_iq2_s_one : sparse_iq2_s_many;
         case GGML_TYPE_IQ4_XS:

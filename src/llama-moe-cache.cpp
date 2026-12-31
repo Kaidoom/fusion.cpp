@@ -1432,14 +1432,19 @@ struct llama_moe_cache::impl {
                 n_layer_main == 40 && std::all_of(groups.begin(), groups.end(), [](const group & g) {
                     return llama_moe_qwen4_layout(g.ref);
                 });
-        const bool nano = model.arch == LLM_ARCH_NEMOCHONK && n_expert_used == 10 && n_layer_main == 40 &&
-                std::all_of(groups.begin(), groups.end(), [](const group & g) {
-                    return g.unscaled() && llama_moe_nano_layout(g.ref);
-                });
+        const bool nano_model = model.arch == LLM_ARCH_NEMOCHONK && n_expert_used == 10 && n_layer_main == 40;
+        const auto nano_layout = [&](bool iq) {
+            return nano_model && std::all_of(groups.begin(), groups.end(), [iq](const group & g) {
+                return g.unscaled() && llama_moe_nano_layout(g.ref, iq);
+            });
+        };
+        const bool nano_mx = nano_layout(false);
+        const bool nano_iq = nano_layout(true);
+        const bool nano = nano_mx || nano_iq;
         // Keep the fixed-share policy for Qwen4 and Nano unless explicitly enabled.
         const int mode = adaptive ? atoi(adaptive) : 0;
-        const bool nano_cost = nano && (mode == 2 || mode == 3);
-        const bool enabled = adaptive ? mode == 1 || nano_cost : flash;
+        const bool nano_cost = nano_mx && (mode == 2 || mode == 3);
+        const bool enabled = adaptive ? mode == 1 || nano_cost || (nano_iq && mode == 2) : flash;
         const bool supported = (model.arch == LLM_ARCH_QWEN4EXP && (flash || qwen4)) || nano;
         balance = cpu_share > 0.0f && cpu_share < 1.0f && supported && enabled && devices.size() == 1 &&
                   reuse && atoi(reuse) == 1 && !getenv("LLAMA_MOE_CACHE_TRACE") &&
@@ -1711,7 +1716,7 @@ struct llama_moe_cache::impl {
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
-        if (nano_early) {
+        if (nano_early || (nano_iq && upload_moe)) {
             // Publish the route maps without a pageable staging copy before the expert uploads.
             auto * pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend));
             if (pinned && ggml_backend_buft_is_host(pinned)) {

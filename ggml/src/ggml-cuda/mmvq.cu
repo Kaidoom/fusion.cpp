@@ -686,11 +686,13 @@ static void ggml_cuda_mmvq_moe_launch(
             ncols_dst, ids_stride);
     };
 
-    if constexpr (type == GGML_TYPE_MXFP4) {
+    if constexpr (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS ||
+                  type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS) {
         // Interleave both tokens' routes so shared weights stay hot even when their ranks differ.
         // Group adjacent rows per route to reduce the cost of masked experts in the upload pass.
         constexpr int warps_per_route = 4;
         if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE && ncols_dst == 2 && nchannels_dst == 10 &&
+                nblocks_rows % warps_per_route == 0 &&
                 type_dst == GGML_TYPE_F32 && !has_fusion && !fusion.shared_up &&
                 ((ncols_x == 768 && nrows_x == 4096) || (ncols_x == 4096 && nrows_x == 768))) {
             launch_params.block_nums = dim3(nchannels_dst, ncols_dst, nblocks_rows / warps_per_route);

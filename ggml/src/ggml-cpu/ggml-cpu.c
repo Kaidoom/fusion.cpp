@@ -3456,8 +3456,8 @@ static bool ggml_cpu_try_sparse_ffn(const struct ggml_cgraph * graph, int idx, c
 }
 
 #ifdef GGML_CPU_SPARSE_MMVQ
-// The latent MXFP4 experts apply squared ReLU after a tanh soft cap.
-static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, const struct ggml_compute_params * p) {
+// Nano latent experts apply squared ReLU after a tanh soft cap.
+static bool ggml_cpu_try_nano_ffn(const struct ggml_cgraph * graph, int idx, const struct ggml_compute_params * p) {
     const enum ggml_op ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE,
                                  GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID };
     const int output = idx + 6;
@@ -3471,7 +3471,11 @@ static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, co
     const struct ggml_tensor * ids  = nodes[0]->src[2];
     const struct ggml_tensor * down = dst->src[0];
     enum { k = 768, m = 4096, used = 10, tile = 128 };
-    if (up->type != GGML_TYPE_MXFP4 || down->type != GGML_TYPE_MXFP4 ||
+    const bool mx = up->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_MXFP4;
+    const bool iq = up->type == GGML_TYPE_IQ2_XXS ? down->type == GGML_TYPE_IQ2_S :
+                    (up->type == GGML_TYPE_IQ3_S || up->type == GGML_TYPE_IQ3_XXS) &&
+                    (down->type == GGML_TYPE_IQ3_S || down->type == GGML_TYPE_IQ3_XXS || down->type == GGML_TYPE_IQ2_S);
+    if ((!mx && !iq) ||
             up->op != GGML_OP_NONE || down->op != GGML_OP_NONE ||
             up->ne[0] != k || up->ne[1] != m || down->ne[0] != m || down->ne[1] != k ||
             up->ne[2] != down->ne[2] || !ggml_is_contiguous(up) || !ggml_is_contiguous(down) ||
@@ -3512,7 +3516,8 @@ static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, co
 
     char * x = p->wdata;
     char * z = x + offset;
-    const ggml_vec_dot_t dot = ggml_sparse_mmvq_dot(GGML_TYPE_MXFP4, tokens);
+    const ggml_vec_dot_t dot = ggml_sparse_mmvq_dot(up->type, tokens);
+    const ggml_vec_dot_t dot_down = ggml_sparse_mmvq_dot(down->type, tokens);
     if (count > 0) {
         for (int t = ith; t < tokens; t += nth) {
             ggml_sparse_pack_q8((const float *) in->data + t*k, x + t*row, k);
@@ -3582,7 +3587,7 @@ static bool ggml_cpu_try_mxfp4_ffn(const struct ggml_cgraph * graph, int idx, co
         for (int id = head; id >= 0; id = next[id]) {
             float * out = (float *) dst->data + active[id]*k;
             for (int j = start; j < start + block; ++j) {
-                dot(m, out + j, 0, w + j*down->nb[1], 0, z + id*mid, 0, 1);
+                dot_down(m, out + j, 0, w + j*down->nb[1], 0, z + id*mid, 0, 1);
             }
         }
     }
@@ -3606,7 +3611,7 @@ static int ggml_cpu_try_fuse_ops(
 
     if (ggml_cpu_sparse_ffn && node->op == GGML_OP_MUL_MAT_ID) {
 #ifdef GGML_CPU_SPARSE_MMVQ
-        if (ggml_cpu_sparse_mmvq && node->src[0]->type == GGML_TYPE_MXFP4 && ggml_cpu_try_mxfp4_ffn(cgraph, node_n, params)) {
+        if (ggml_cpu_sparse_mmvq && node->src[0]->ne[0] == 768 && ggml_cpu_try_nano_ffn(cgraph, node_n, params)) {
             return 6;
         }
 #endif

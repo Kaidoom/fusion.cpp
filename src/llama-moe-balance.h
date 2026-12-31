@@ -53,15 +53,24 @@ inline bool llama_moe_qwen4_layout(const std::vector<ggml_tensor *> & experts) {
 }
 
 // Nano routes through a latent up and down pair without a separate gate.
-inline bool llama_moe_nano_layout(const std::vector<ggml_tensor *> & experts) {
+inline bool llama_moe_nano_layout(const std::vector<ggml_tensor *> & experts, bool iq = false) {
     if (experts.size() != 2) {
         return false;
     }
     const auto * up   = experts[0];
     const auto * down = experts[1];
-    return up->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_MXFP4 &&
-           up->ne[0] == 768 && up->ne[1] == 4096 && up->ne[2] == 512 && up->ne[3] == 1 &&
-           down->ne[0] == 4096 && down->ne[1] == 768 && down->ne[2] == 512 && down->ne[3] == 1;
+    if (up->ne[0] != 768 || up->ne[1] != 4096 || up->ne[2] != 512 || up->ne[3] != 1 ||
+            down->ne[0] != 4096 || down->ne[1] != 768 || down->ne[2] != 512 || down->ne[3] != 1) {
+        return false;
+    }
+    if (!iq) {
+        return up->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_MXFP4;
+    }
+    if (up->type == GGML_TYPE_IQ2_XXS) {
+        return down->type == GGML_TYPE_IQ2_S;
+    }
+    return (up->type == GGML_TYPE_IQ3_S || up->type == GGML_TYPE_IQ3_XXS) &&
+           (down->type == GGML_TYPE_IQ3_S || down->type == GGML_TYPE_IQ3_XXS || down->type == GGML_TYPE_IQ2_S);
 }
 
 // Later Nano layers share more experts across the two verification tokens. Weight each

@@ -2436,12 +2436,20 @@ static __global__ void upload_mmid_rows(const uint4 * __restrict__ src, uint4 * 
     dst[i] = (mask & (1u << row)) ? src[i] : make_uint4(0, 0, 0, 0);
 }
 
+static bool ggml_cuda_nano_projection(const ggml_tensor * w, bool up) {
+    if (!w || w->ne[0] != (up ? 768 : 4096) || w->ne[1] != (up ? 4096 : 768)) {
+        return false;
+    }
+    return w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_IQ3_S || w->type == GGML_TYPE_IQ3_XXS ||
+           w->type == (up ? GGML_TYPE_IQ2_XXS : GGML_TYPE_IQ2_S);
+}
+
 static bool ggml_backend_cuda_set_mmid_rows_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
     // One bit per expert row, in token order. Qwen4 verification can fill all 32 bits.
     static const bool enable_qwen4 = ggml_cuda_env_int("GGML_CUDA_MOE_SPARSE_UPLOAD", 0) == 1;
     const bool nano = src->ne[0] == 768 && src->ne[1] == 10 && src->ne[2] == 2 &&
-                      src->src[0] && src->src[0]->type == GGML_TYPE_MXFP4;
+                      ggml_cuda_nano_projection(src->src[0], false);
     const bool flash = src->ne[0] == 2560 && src->ne[1] == 10 && src->ne[2] <= 3;
     const bool qwen4 = enable_qwen4 && src->ne[0] == 2048 && src->ne[1] == 8 && src->ne[2] <= 4;
     if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_ADA_LOVELACE ||
@@ -2645,7 +2653,7 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
 
     if (!streams.moe_graph) {
         // Nano has no gate projection. Join at the first matmul that reads newly uploaded slots.
-        const bool nano = bank->type == GGML_TYPE_MXFP4;
+        const bool nano = ggml_cuda_nano_projection(bank, true);
         const int per_pass = nano ? 2 : 3;
         int join = -1;
         int count = 0;
@@ -2658,7 +2666,7 @@ static bool ggml_backend_cuda_upload_moe_async(ggml_backend_t backend, const ggm
             if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || count >= 2*per_pass) {
                 return false;
             }
-            if (nano && (node->src[0]->type != GGML_TYPE_MXFP4 ||
+            if (nano && (!ggml_cuda_nano_projection(node->src[0], count%2 == 0) ||
                     (count == 1 && node->src[2]->data != first[0]->src[2]->data) ||
                     (count == 3 && node->src[2]->data != graph->nodes[join]->src[2]->data))) {
                 return false;
