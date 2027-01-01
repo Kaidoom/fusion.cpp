@@ -1318,6 +1318,7 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         uint32_t n_expert = 0;
         size_t draft_experts = 0;
     };
+    bool igpu = false; // known after the first measurement
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
         uint32_t n_skip       = 0;
@@ -1327,6 +1328,10 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
             auto cparams = common_context_params_to_llama(params);
             if (cparams.moe_cache_size == 0) {
                 cparams.moe_cache_host_size = 0;
+            }
+            if (igpu && params.load_mode == LLAMA_LOAD_MODE_MMAP && mparams.lazy_mode == LLAMA_LAZY_MODE_AUTO) {
+                // The dry run disables mmap, so account for tensors read on demand explicitly.
+                mparams.lazy_mode = LLAMA_LAZY_MODE_ON;
             }
             if (dflash2) {
                 auto draft = common_base_params_to_speculative(params);
@@ -1388,11 +1393,35 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     auto weight = [&](const measurement & m, size_t i) {
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
     };
-    // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
-    // the free memory of an integrated GPU is the RAM, which the host weights need too
+    auto is_cuda = [](ggml_backend_dev_t dev) {
+        return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+    };
+    // whether the host weights stay in the mapped file: as in load_tensors, auto falls back to a full load if any device requires it
+    auto pageable = [&](const measurement & m) {
+        if (!llama_supports_mmap() || (params.load_mode != LLAMA_LOAD_MODE_MMAP && params.load_mode != LLAMA_LOAD_MODE_AUTO)) {
+            return false;
+        }
+        for (ggml_backend_dev_t dev : m.devs) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (params.load_mode == LLAMA_LOAD_MODE_AUTO && !props.caps.mmap_support) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // An integrated GPU shares RAM with the host. File-backed experts can be reclaimed.
     auto room_dev = [&](const measurement & m, size_t i) {
-        const auto & host = m.mem.back();
-        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
+        int64_t shared = 0;
+        if (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const auto & host = m.mem.back();
+            const int64_t mapped = pageable(m) ? (int64_t) host.model_experts : 0;
+            shared = std::max<int64_t>(host_weights(m) - mapped, 0) + (int64_t) (host.context + host.compute);
+            if (is_cuda(m.devs[i])) {
+                // CUDA reports all available RAM. Leave space for the page cache.
+                shared += std::min<int64_t>(4096*MiB, mapped);
+            }
+        }
         return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared;
     };
     // the largest cache that leaves this on every device, the cache splits its size among the devices by their free memory
@@ -1432,16 +1461,30 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
         params.moe_cache_cpu_share       = cpu_share_user;
     };
 
+    auto measure_no_cache = [&](measurement & m) {
+        params.moe_cache_size = 0;
+        const bool ok = measure(m);
+        params.moe_cache_size = size_user;
+        return ok;
+    };
+
     // without the cache first: what the model needs as it is
     measurement m;
-    params.moe_cache_size = 0;
-    const bool measured = measure(m);
-    params.moe_cache_size = size_user;
-    if (!measured) {
+    if (!measure_no_cache(m)) {
         return;
     }
     if (m.devs.empty() || m.n_expert == 0) {
         LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
+        return;
+    }
+
+    bool cuda = true;
+    for (ggml_backend_dev_t dev : m.devs) {
+        cuda = cuda && is_cuda(dev);
+        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    const int64_t ram_avail = (int64_t) llama_mem_available();
+    if (igpu && params.load_mode == LLAMA_LOAD_MODE_MMAP && !measure_no_cache(m)) {
         return;
     }
 
@@ -1468,15 +1511,42 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
             tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
         }
         tbo[0] = llm_ffn_exps_cpu_override();
-        params.moe_cache_size = 0;
-        const bool ok = measure(m);
-        params.moe_cache_size = size_user;
-        if (!ok || (!can_reduce && room(m) <= 0 && size_user == 0)) {
+        if (!measure_no_cache(m)) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
         }
         line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
+    }
+    // on an integrated GPU, auto loads the host experts into the RAM that the device cache uses too
+    // keep them in the mapped file when they do not fit in the RAM, or when loading them leaves less than the given size or 512 MiB for the cache:
+    // the cache holds the experts that are used
+    const int64_t host_loaded = host_weights(m);
+    const int64_t ram_host    = host_loaded + (int64_t) (m.mem.back().context + m.mem.back().compute);
+    bool mmap_igpu = false;
+    if (igpu && !keep.load_mode && params.moe_cache_host_size == 0 && params.load_mode == LLAMA_LOAD_MODE_AUTO && llama_supports_mmap() && !pageable(m)) {
+        const bool    ram_short   = ram_avail > 0 && ram_host + 4096*MiB > ram_avail;
+        const int64_t room_loaded = room(m);
+        const int64_t room_min    = std::min(size_user > 0 ? (int64_t) size_user : 512*MiB, (int64_t) m.mem.back().model_experts);
+        if (ram_short || room_loaded < room_min) {
+            params.load_mode = LLAMA_LOAD_MODE_MMAP;
+            measurement m_map;
+            if (!measure_no_cache(m_map)) {
+                restore();
+                return;
+            }
+            mmap_igpu = ram_short || room(m_map) > room_loaded;
+            if (mmap_igpu) {
+                m = m_map;
+            } else {
+                params.load_mode = LLAMA_LOAD_MODE_AUTO;
+            }
+        }
+    }
+    if (!placement_user && !can_reduce && room(m) <= 0 && size_user == 0) {
+        restore();
+        LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
+        return;
     }
     const int64_t host_model = host_weights(m);
 
@@ -1550,16 +1620,11 @@ static void common_moe_cache_fit(common_params & params, common_mtp_fit * mtp) {
     }
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
-    bool cuda = true;
-    bool igpu = false;
-    for (ggml_backend_dev_t dev : m.devs) {
-        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
-        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
-    }
-    const int64_t ram_avail = (int64_t) llama_mem_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
-    if (!keep.load_mode) {
+    if (mmap_igpu) {
+        line_load = "mmap (leave RAM for the integrated GPU cache)";
+    } else if (!keep.load_mode) {
         if (params.moe_cache_host_size > 0) {
             params.load_mode = LLAMA_LOAD_MODE_MMAP;
             line_load = "mmap (host expert cache requested)";

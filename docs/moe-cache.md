@@ -15,7 +15,9 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 
 Fusion leaves the host tier disabled unless you request it. With an explicit host budget, `--moe-cache-fit` selects `mmap` unless you specify a load mode. The fit keeps your thread counts and preserves the draft microbatch when increasing the target's prefill microbatch.
 
-With CUDA, batches of up to eight tokens can look up and fill the cache on the device when host expert weights are pinned, including memory-mapped weights pinned at load. A CPU share, borrowed workspace, host cache, rotated weights or tracing keeps routing on the host.
+Contexts using an MoE cache keep Fusion's two graph arenas. The cache can borrow space in the main scheduler's compute buffers, so its graphs must track that scheduler's allocations. DFlash2 drafts also keep separate plans for feature injection and drafting. Other contexts can use the upstream graph arenas for different microbatch shapes.
+
+With CUDA or Vulkan, batches of up to eight tokens can look up and fill the cache on the device when host expert weights are pinned, including memory-mapped weights pinned at load. A CPU share, borrowed workspace, host cache, rotated weights or tracing keeps routing on the host.
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
@@ -89,6 +91,8 @@ Set `GGML_CUDA_MOE_SPARSE_UPLOAD=0` before starting the server to compare with t
 On NVIDIA Ada (SM 89), both Nano MXFP4 and mixed IQ experts can use a specialized matrix-vector kernel for two tokens with ten routes each. The kernel uses the fixed 768 by 4096 up projection and 4096 by 768 down projection to select the number of output rows per warp. For the MXFP4 down projection it reads aligned words from the existing 17-byte blocks. This needs no weight conversion or extra cache space.
 
 Dispatch is automatic for packed route IDs, contiguous expert banks and F32 outputs. The up projection shares its activation across the ten routes of each token. The down projection has a separate activation for each route. A negative route ID still writes zeros. Other devices, shapes and strides keep their existing paths.
+
+On Ada, single-column MXFP4 and routed verification use two packed words per lane to preserve the reduction order of the Nano kernels. Multi-column dense MXFP4 uses the four-word configuration.
 
 For Nano MXFP4 and mixed IQ models, the CUDA backend can pack the capped squared ReLU directly into the Q8_1 input of the down projection. This saves one CUDA launch and avoids writing and reading a 320 KiB F32 intermediate per eligible pass. The down projection uses the same 90 KiB of temporary Q8_1 storage as before. The model weights, KV cache and MoE slot budget stay unchanged.
 
@@ -211,9 +215,9 @@ build/bin/llama-server -m model.gguf --moe-cache-fit
 |---|---|
 | experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise |
 | `--ubatch-size` | `--batch-size` (at most 2048), when the larger compute buffers take at most a quarter of the memory left for the cache; else 1024 by the same test. A prompt uploads the experts that it uses once per ubatch |
-| `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy. Tensors that are read on demand (`--lazy-mode`) are not loaded and do not count |
+| `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy. Tensors that are read on demand (`--lazy-mode`) are not loaded and do not count. With automatic loading on an integrated GPU, fit can select `mmap` to leave more RAM for the cache. |
 | `--moe-cache-cpu-share` | by the part of the host experts that the cache holds. With pinned host experts: 0.75 below a quarter, 0.5 below a half. With mmap'd host experts that fit in the available RAM: 0.9 below a half. 0 from a half on, on an integrated GPU, or with other backends |
-| `--moe-cache-mib` | the free device memory minus the model, the context, the compute buffers and the margin of `--fit-target` |
+| `--moe-cache-mib` | the free device memory minus the model, the context, the compute buffers and the margin of `--fit-target`. Integrated GPUs also account for host RAM. Unlocked mapped experts can be reclaimed. CUDA reserves up to 4 GiB for their page cache. |
 
 The CPU share is not measured on the machine: the best value is higher when the RAM is fast against the link to the device, and lower when it is slow. The script below measures it, with the lookup on the host.
 

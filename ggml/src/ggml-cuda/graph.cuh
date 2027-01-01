@@ -53,6 +53,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     int moe_join = -1;
+    bool disable_fusion = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
